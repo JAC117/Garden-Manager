@@ -208,6 +208,9 @@ input[type=checkbox], input[type=radio] { width: 18px; height: 18px; margin: 0; 
 .plan-bar { display: flex; align-items: center; gap: 12px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--line); min-height: 60px; }
 .plan-bar p { flex: 1; font-size: 14px; }
 :is(.plan-bar, .checks) .good { color: var(--good); } :is(.plan-bar, .checks) .bad { color: var(--bad); } :is(.plan-bar, .checks) .close { color: var(--warn); }
+#plan:not(.placing) :is(.d-soil, .d-grid) { cursor: pointer; }
+.stage, #inspector { scroll-margin-top: 68px; }
+.spot { pointer-events: none; fill: none; stroke: var(--leaf); } .spot .room { stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; } .spot .pin { fill: var(--card); }
 #plan { padding: 8px; display: flex; justify-content: center; outline-offset: -4px; }
 #plan svg { display: block; user-select: none; -webkit-user-select: none; }
 #plan.placing { touch-action: none; cursor: crosshair; }
@@ -218,6 +221,10 @@ input[type=checkbox], input[type=radio] { width: 18px; height: 18px; margin: 0; 
 .pairs .icon { width: 18px; height: 18px; margin-top: 1px; }
 .pairs .good .icon { color: var(--good); } .pairs .bad .icon { color: var(--bad); } .pairs .close .icon { color: var(--warn); }
 .stack { display: grid; gap: 8px; }
+.fits { list-style: none; margin: 4px 0 0; padding: 0; }
+.fits li { display: flex; align-items: center; gap: 10px; margin: 0 -8px; padding: 8px; border-radius: 8px; } .fits li:hover { background: var(--hover); }
+.fits li > span:nth-child(2) { flex: 1; min-width: 0; } .fits small { display: block; }
+.fits .name { padding: 0; border: 0; background: none; font-size: 15px; font-weight: 500; text-align: left; cursor: pointer; } .fits .name:hover { text-decoration: underline; text-underline-offset: 3px; }
 .earlier { list-style: none; margin: 8px 0 0; padding: 0; }
 .earlier li { display: flex; align-items: center; } .earlier .icon-btn { width: 30px; height: 30px; opacity: .55; } .earlier .icon-btn:is(:hover, :focus-visible) { opacity: 1; }
 .earlier .line {
@@ -566,6 +573,10 @@ function found(item) {
 
 const today = () => S.status.today;
 const month = () => Number(today().slice(5, 7));
+const inSeason = crop => crop.sow_months.includes(month()) || crop.transplant_months.includes(month());
+/** How to start a crop this month. */
+const bestStart = crop => !crop.transplant_months.length ? 'seed' : !crop.sow_months.length || crop.transplant_months.includes(month()) ? 'seedling'
+  : crop.sow_months.includes(month()) ? 'seed' : 'seedling';
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const noon = day => new Date(`${day}T12:00:00Z`);
 const daysBetween = (from, to) => Math.round((noon(to) - noon(from)) / 864e5);
@@ -822,6 +833,24 @@ function grewHere(plant, day = plant.planted_on) {
     : e.spots.some(([x, y]) => Math.hypot(plant.x_cm - x, plant.y_cm - y) < (radius + e.spacing_cm / 2) * .9));
 }
 
+/** What could go in this spot now, best first, with what speaks for it and against it. */
+function fitting(spot, plants, bed) {
+  const found = [];
+  for (const crop of S.crops.filter(inSeason)) {
+    const plant = { ...spot, id: 0, crop_id: crop.id }, near = neighbours(plant, plants), [before] = grewHere(plant, today());
+    if (near.some(n => n.close)) continue;
+    const names = kind => [...new Set(near.filter(n => n.kind === kind).map(n => n.plant.crop_name))].join(', ');
+    found.push({ crop, good: names('good'), against: [
+      names('bad') && `Keep away from ${names('bad')}`,
+      before && `${before.crop_name} grew here until ${fmtDay(before.ended_on)}`,
+      crop.sun === 'Full Sun' ? bed.sun !== 'Full Sun' && 'Prefers full sun' : bed.sun === 'Full Shade' && 'Needs some sun',
+    ].filter(Boolean) });
+  }
+  return found.sort((a, b) => a.against.length - b.against.length || Boolean(b.good) - Boolean(a.good) || b.crop.spacing_cm - a.crop.spacing_cm);
+}
+/** The widest crop that has room in a spot. */
+const roomAt = (spot, plants) => Math.min(...plants.map(p => 2 * (Math.hypot(p.x_cm - spot.x_cm, p.y_cm - spot.y_cm) / .9 - S.crop.get(p.crop_id).spacing_cm / 2)));
+
 function growth(plant) {
   const total = daysBetween(plant.planted_on, plant.harvest_from);
   return Math.max(0, Math.min(1, daysBetween(plant.planted_on, today()) / Math.max(1, total)));
@@ -908,6 +937,7 @@ const Plan = {
   bed: null, scale: 2, tool: null, selected: null, method: 'seedling', search: '',
   date: null,  // null stands for today, whichever day that is when something gets planted
   hover: null, row: null, drag: null, keys: null, draggedAt: -1000,
+  spot: null, tap: null, preview: null, allFits: false,  // an empty spot to find a crop for, and the crop that is tried out in it
   shown: null, allPast: false,  // the earlier crop that is marked on the plan, and whether the whole list is open
   moves: [], saving: null,  // moves that still have to be saved, oldest first, and the job that does it
   turn: 0,  // counts changes to the plants, so that an older list isn't put over them
@@ -917,7 +947,7 @@ const Plan = {
   get day() { return this.date ?? today(); },
 
   open(bed) {
-    if (this.bed?.id !== bed.id) Object.assign(this, { tool: null, selected: null, keys: null, date: null, shown: null, allPast: false });
+    if (this.bed?.id !== bed.id) Object.assign(this, { tool: null, selected: null, spot: null, keys: null, date: null, shown: null, allPast: false });
     if (!S.crops.some(c => c.id === this.tool)) this.tool = null;  // deleted since it was picked
     this.bed = bed;
   },
@@ -927,7 +957,24 @@ const Plan = {
     const inside = at.x >= -8 && at.y >= -8 && at.x <= this.bed.width_cm + 8 && at.y <= this.bed.length_cm + 8;
     return { raw: at, inside, x_cm: this.snap(at.x, this.bed.width_cm), y_cm: this.snap(at.y, this.bed.length_cm) };
   },
-  taken(spot, except) { return this.plants.some(p => p.id !== except && Math.abs(p.x_cm - spot.x_cm) < 1 && Math.abs(p.y_cm - spot.y_cm) < 1); },
+  at(spot, except) { return this.plants.find(p => p.id !== except && Math.abs(p.x_cm - spot.x_cm) < 1 && Math.abs(p.y_cm - spot.y_cm) < 1); },
+  taken(spot, except) { return Boolean(this.at(spot, except)); },
+  select(id) { this.selected = id; this.spot = null; this.draw(); },
+
+  /** Show what fits in an empty spot, or stop when it is chosen again. */
+  ask({ x_cm, y_cm }) {
+    const there = this.at({ x_cm, y_cm });
+    if (there) return this.select(there.id);
+    this.spot = this.spot?.x_cm === x_cm && this.spot.y_cm === y_cm ? null : { x_cm, y_cm };
+    this.preview = null;
+    this.allFits = false;
+    this.draw();
+    if (this.spot) this.reveal('#inspector');
+  },
+  /** On a phone the plan and its details are below each other, so go to the one that matters now. */
+  reveal(selector) {
+    if (innerWidth <= 760) $(selector)?.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  },
 
   /** Spots for a click, or for a straight row when the pointer was dragged. */
   spots() {
@@ -948,7 +995,6 @@ const Plan = {
     const past = this.tool ? tooSoon(S.crop.get(this.tool).family, this.day) : this.earlier().find(line => line.key === this.shown)?.entries;
     paint(box, drawBed(this.bed, this.plants, this.scale, { selected: this.selected, past }));
     box.classList.toggle('placing', Boolean(this.tool));
-    box.tabIndex = this.tool ? 0 : -1;
     paint($('#inspector'), this.inspector());
     this.drawGhosts();
   },
@@ -974,7 +1020,12 @@ const Plan = {
       const near = neighbours(plant, this.plants), before = grewHere(plant);
       layer.innerHTML = put(show(plant, near));
       message = this.taken(plant, plant.id) ? html`<span class="bad">Something is already planted there.</span>` : near.length || before.length ? this.describe(near, before, S.crop.get(plant.crop_id)) : html`Let go to move ${plant.crop_name}.`;
-    } else layer.innerHTML = '';
+    } else {
+      const spot = this.spot ?? (document.activeElement === $('#plan') && this.keys), px = 1 / this.scale;
+      const plant = spot && this.preview && { ...spot, id: 0, crop_id: this.preview }, room = spot && Math.min(roomAt(spot, this.plants), 2 * Math.max(this.bed.width_cm, this.bed.length_cm));
+      layer.innerHTML = put(plant ? show(plant, neighbours(plant, this.plants)) : spot && html`<g class="spot" transform="translate(${spot.x_cm} ${spot.y_cm})">
+        ${room > 0 && room <= 150 && html`<circle class="room" r="${room / 2}" stroke-width="1.5"/>`}<circle class="pin" r="${11 * px}" stroke-width="${2 * px}"/><path stroke-width="${2 * px}" d="M${-5 * px} 0H${5 * px}M0 ${-5 * px}V${5 * px}"/></g>`);
+    }
     paint($('#plan-says'), message || this.hint());
   },
 
@@ -989,7 +1040,8 @@ const Plan = {
   },
 
   hint() {
-    if (!this.tool) return this.plants.length ? 'Select a plant for details, or drag it to move.' : `Choose a crop, then ${tapWord.toLowerCase()} the bed to plant it.`;
+    if (!this.tool) return this.plants.length ? `Select a plant for details or drag it to move. ${tapWord} an empty spot to see what fits there.`
+      : `Choose a crop, then ${tapWord.toLowerCase()} the bed to plant it. Or ${tapWord.toLowerCase()} a spot first to see what fits there.`;
     const crop = S.crop.get(this.tool);
     const [last] = tooSoon(crop.family, this.day);
     return html`${tapWord} to plant ${crop.name}, ${unit.short(crop.spacing_cm)} apart. Drag to plant a row.
@@ -1024,8 +1076,25 @@ const Plan = {
       ${lines.length > 0 && field('Warn if the same family returns', html`<select id="rotation-years" data-change="rotation-years" style="font-size:14px;min-height:36px;padding:5px 10px">${options([[0, 'Never'], ...[1, 2, 3, 4, 5].map(n => [n, `Within ${plural(n, 'year')}`])], S.past.years)}</select>`)}</div>`;
   },
 
+  fits() {
+    const { spot } = this, all = fitting(spot, this.plants, this.bed), list = this.allFits ? all : all.slice(0, 8), room = roomAt(spot, this.plants);
+    const row = ({ crop, good, against }) => {
+      const seed = bestStart(crop) === 'seed';
+      return html`<li data-fit="${crop.id}">${familyDot(crop.family)}<span><button type="button" class="name" data-act="crop" data-id="${crop.id}">${crop.name}</button>
+        <small class="muted">${seed ? 'Seed' : 'Seedling'}, ${unit.short(crop.spacing_cm)} apart</small>${good && html`<small class="good">Good next to ${good}</small>`}${against.map(text => html`<small class="close">${text}</small>`)}</span>
+        <button type="button" class="btn" data-act="plant-here" data-id="${crop.id}" aria-label="${seed ? 'Sow' : 'Plant'} ${crop.name} here">${seed ? 'Sow' : 'Plant'}</button></li>`;
+    };
+    const group = (title, items) => items.length > 0 && html`${title && html`<h3 style="margin-top:12px;color:var(--ink2)">${title}</h3>`}<ul class="fits checks">${items.map(row)}</ul>`;
+    const good = list.filter(f => !f.against.length), rest = list.filter(f => f.against.length);
+    return html`<div class="pane"><div class="split"><h2>What fits here</h2><button class="icon-btn" data-act="close-fits" aria-label="Close suggestions">${icon('close')}</button></div>
+      <p class="muted small">${unit.short(spot.x_cm)} across, ${unit.short(spot.y_cm)} down. ${room > 150 ? 'Plenty of room.' : room >= Math.min(...S.crops.map(c => c.spacing_cm)) ? `Room for crops up to ${unit.short(Math.floor(room))} wide.` : 'No room left.'}</p>
+      ${all.length ? html`${group('', good)}${group('With a catch', rest)}` : html`<p style="margin-top:10px">Nothing that suits ${MONTHS[month() - 1]} fits here. Try another spot, or choose any crop from the list.</p>`}
+      ${list.length < all.length && html`<button type="button" class="btn quiet" data-act="all-fits">Show all ${all.length}</button>`}</div>`;
+  },
+
   inspector() {
     const plant = this.plants.find(p => p.id === this.selected);
+    if (!plant && this.spot) return this.fits();
     if (!plant) {
       const pairs = pairsIn(this.plants), kin = [...new Set(this.plants.map(p => S.crop.get(p.crop_id).family))];
       const words = { bad: 'are poor neighbours', close: 'are planted too close', good: 'help each other' };
@@ -1057,21 +1126,18 @@ const Plan = {
   },
 
   palette() {
-    const words = this.search.toLowerCase(), m = month();
-    const crops = S.crops.filter(c => !words || c.name.toLowerCase().includes(words));
-    const now = crops.filter(c => c.sow_months.includes(m) || c.transplant_months.includes(m)), later = crops.filter(c => !now.includes(c));
+    const words = this.search.toLowerCase(), crops = S.crops.filter(c => !words || c.name.toLowerCase().includes(words));
+    const now = crops.filter(inSeason), later = crops.filter(c => !inSeason(c));
     const item = c => html`<button type="button" class="palette-item" data-act="tool" data-id="${c.id}" aria-pressed="${yes(this.tool === c.id)}">${familyDot(c.family)}<span>${c.name}</span><small class="muted">${unit.short(c.spacing_cm)}</small></button>`;
-    return html`${now.length > 0 && html`<h3>Good to plant in ${MONTHS[m - 1]}</h3>${now.map(item)}`}${later.length > 0 && html`<h3>Out of season</h3>${later.map(item)}`}
+    return html`${now.length > 0 && html`<h3>Good to plant in ${MONTHS[month() - 1]}</h3>${now.map(item)}`}${later.length > 0 && html`<h3>Out of season</h3>${later.map(item)}`}
       ${!crops.length && html`<p class="muted small" style="padding:12px 16px">No crop matches. Add your own in the planner.</p>`}`;
   },
 
   setTool(id) {
     this.tool = this.tool === id ? null : id;
     if (this.tool) {
-      this.selected = null;
-      const crop = S.crop.get(id), m = month();
-      this.method = !crop.transplant_months.length ? 'seed' : !crop.sow_months.length ? 'seedling'
-        : crop.transplant_months.includes(m) ? 'seedling' : crop.sow_months.includes(m) ? 'seed' : 'seedling';
+      this.selected = this.spot = null;
+      this.method = bestStart(S.crop.get(id));
     }
     this.hover = this.row = this.keys = null;
     paint($('#palette-list'), this.palette());
@@ -1090,14 +1156,15 @@ const Plan = {
       ${crop.sun === 'Full Sun' && this.bed.sun !== 'Full Sun' && html`<p class="small" style="color:var(--warn)">Prefers full sun. This bed gets ${this.bed.sun.toLowerCase()}.</p>`}</div>`;
   },
 
-  async place(spots) {
-    if (!spots.length) return;
+  async place(spots, crop = this.tool, method = this.method, date = this.date) {
+    if (!spots.length) return [];
     const planted = await api('POST', 'plants', {
-      bed_id: this.bed.id, crop_id: this.tool, method: this.method, planted_on: this.date, positions: spots.map(({ x_cm, y_cm }) => ({ x_cm, y_cm })),
+      bed_id: this.bed.id, crop_id: crop, method, planted_on: date, positions: spots.map(({ x_cm, y_cm }) => ({ x_cm, y_cm })),
     });
     this.turn++;
     S.plants = [...S.plants.filter(p => !planted.some(n => n.id === p.id)), ...planted];
     this.draw();
+    return planted;
   },
 
   move(plant, to) {
@@ -1140,7 +1207,12 @@ const Plan = {
       }
       const target = event.target.closest('[data-plant]');
       const plant = target && this.plants.find(p => p.id === Number(target.dataset.plant));
-      if (!plant) { if (this.selected) { this.selected = null; this.draw(); } return; }
+      this.tap = null;
+      if (!plant) {
+        if (this.selected) this.select(null);
+        else if (at.inside) this.tap = { ...at, left: event.clientX, top: event.clientY };
+        return;
+      }
       box.setPointerCapture(event.pointerId);
       this.drag = { plant, start: at.raw, to: plant, moved: false };
     };
@@ -1157,8 +1229,12 @@ const Plan = {
         this.drawGhosts();
       }
     };
-    box.onpointerup = () => {
-      if (this.row) {
+    box.onpointerup = event => {
+      if (this.tap) {
+        const { left, top, ...spot } = this.tap;
+        this.tap = null;
+        if (Math.hypot(event.clientX - left, event.clientY - top) < 8) this.ask(spot);
+      } else if (this.row) {
         const spots = this.spots();
         this.row = null;
         this.hover = null;
@@ -1168,25 +1244,39 @@ const Plan = {
         this.drag = null;
         $(`#plant-${plant.id}`)?.style.removeProperty('opacity');  // it isn't drawn anew if it ends up where it was
         if (moved) this.move(plant, to);
-        else { this.selected = plant.id; this.draw(); $(`#plant-${plant.id}`)?.focus({ preventScroll: true }); }
+        else { this.select(plant.id); $(`#plant-${plant.id}`)?.focus({ preventScroll: true }); }
       }
     };
-    box.onpointercancel = () => { this.row = this.drag = this.hover = null; box.painted = null; this.draw(); };
+    box.onpointercancel = () => { this.row = this.drag = this.hover = this.tap = null; box.painted = null; this.draw(); };
     box.onpointerleave = () => { if (!this.row && this.tool) { this.hover = null; this.drawGhosts(); } };
+    box.onfocus = box.onblur = () => { if (!this.tool) this.drawGhosts(); };
     box.onkeydown = event => {
       const step = { ArrowLeft: [-GRID, 0], ArrowRight: [GRID, 0], ArrowUp: [0, -GRID], ArrowDown: [0, GRID] }[event.key];
       const nudge = from => ({ x_cm: this.snap(from.x_cm + step[0], this.bed.width_cm), y_cm: this.snap(from.y_cm + step[1], this.bed.length_cm) });
       const plant = this.plants.find(p => p.id === Number(event.target.closest?.('[data-plant]')?.dataset.plant));
+      const middle = { x_cm: this.snap(this.bed.width_cm / 2, this.bed.width_cm), y_cm: this.snap(this.bed.length_cm / 2, this.bed.length_cm) };
+      const press = event.key === 'Enter' || event.key === ' ';
       if (this.tool) {
         if (event.key === 'Escape') return this.setTool(this.tool);
-        const middle = { x_cm: this.snap(this.bed.width_cm / 2, this.bed.width_cm), y_cm: this.snap(this.bed.length_cm / 2, this.bed.length_cm) };
         if (step) { event.preventDefault(); this.hover = this.keys = this.keys ? nudge(this.keys) : middle; this.drawGhosts(); }
-        else if ((event.key === 'Enter' || event.key === ' ') && this.keys) { event.preventDefault(); if (!this.taken(this.keys)) attempt(() => this.place([this.keys])); }
+        else if (press && this.keys) { event.preventDefault(); if (!this.taken(this.keys)) attempt(() => this.place([this.keys])); }
       } else if (plant && step) { event.preventDefault(); this.move(plant, nudge(plant)); }
-      else if (plant && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); this.selected = plant.id; this.draw(); }
+      else if (plant && press) { event.preventDefault(); this.select(plant.id); }
       else if (plant && event.key === 'Delete') actions['remove-plant']({ id: plant.id });
-      else if (event.key === 'Escape' && this.selected) { this.selected = null; this.draw(); }
+      else if (event.key === 'Escape' && (this.selected || this.spot)) this.select(null);
+      else if (event.target === box && step) { event.preventDefault(); this.keys = this.keys ? nudge(this.keys) : middle; this.spot = null; this.draw(); }
+      else if (event.target === box && press && this.keys) { event.preventDefault(); this.ask(this.keys); }
     };
+  },
+
+  /** Try out a suggested crop on the plan while it is pointed at. */
+  wireFits(aside) {
+    const look = event => {
+      const crop = event.type === 'pointerleave' ? null : event.target.closest('[data-fit]')?.dataset.fit ?? null;
+      if (crop !== this.preview && event.pointerType !== 'touch') { this.preview = crop; this.drawGhosts(); }
+    };
+    aside.onpointerover = aside.onpointerleave = look;
+    aside.addEventListener('focusin', look);
   },
 
   /** Drag straight from the crop list onto the bed. Touch uses tap to choose, tap to plant. */
@@ -1393,7 +1483,7 @@ const bedPage = {
     const bed = S.beds.find(b => b.id === Number(id));
     if (!bed) return html`<div class="card empty"><h2>That bed no longer exists</h2><p>It may have been deleted on another device.</p><a class="btn" href="#/beds">Back to beds</a></div>`;
     Plan.open(bed);
-    const m = month(), now = S.crops.filter(c => c.sow_months.includes(m) || c.transplant_months.includes(m)), later = S.crops.filter(c => !now.includes(c));
+    const now = S.crops.filter(inSeason), later = S.crops.filter(c => !inSeason(c));
     return html`<div class="head"><div><a class="btn quiet" href="#/beds" style="margin-left:-10px">${icon('back')}Beds</a><h1>${bed.name}</h1>
         <p>${unit.size(bed)}, ${bed.sun.toLowerCase()}, top edge faces ${bed.orientation}</p></div>
         <div class="actions"><button class="btn" data-act="edit-bed" data-id="${bed.id}">${icon('pencil')}Edit bed</button></div></div>
@@ -1405,13 +1495,14 @@ const bedPage = {
             <optgroup label="Good to plant now">${options(now.map(c => [c.id, c.name]), Plan.tool)}</optgroup><optgroup label="Out of season">${options(later.map(c => [c.id, c.name]), Plan.tool)}</optgroup></select>`)}</div>
           <div id="plant-as">${Plan.plantAs()}</div>
           <div id="palette-list" class="palette-list" style="padding-bottom:8px">${Plan.palette()}</div></section>
-        <section class="card stage" aria-label="Bed plan" style="max-height:none"><div class="plan-bar"><p id="plan-says" aria-live="polite"></p>${compass(bed)}</div><div id="plan"></div></section>
+        <section class="card stage" aria-label="Bed plan" style="max-height:none"><div class="plan-bar"><p id="plan-says" aria-live="polite"></p>${compass(bed)}</div><div id="plan" tabindex="0" role="group" aria-label="Plan. Use the arrow keys to choose a spot, then press Enter."></div></section>
         <aside class="card" id="inspector" aria-label="Details"></aside></div>`;
   },
   ready() {
     if (!$('#plan')) return;
     Plan.wire($('#plan'));
     Plan.wirePalette($('#palette-list'));
+    Plan.wireFits($('#inspector'));
     Plan.draw();
   },
   refresh() { if ($('#bed-water')) paint($('#bed-water'), bedWater()); },
@@ -1555,7 +1646,7 @@ function lanes(crop) {
 
 function gantt() {
   const { search, family: kin, now } = S.planner, m = month(), words = search.toLowerCase();
-  const list = S.crops.filter(c => (!now || c.sow_months.includes(m) || c.transplant_months.includes(m)) && (!kin || c.family === kin)
+  const list = S.crops.filter(c => (!now || inSeason(c)) && (!kin || c.family === kin)
     && (!words || `${c.name} ${c.family} ${family(c.family).label}`.toLowerCase().includes(words)));
   if (!list.length) return html`<div class="card empty"><h2>No crops match</h2><p>Try a different search, or turn off Plant now to see the whole year.</p><button class="btn" data-act="clear-filters">Clear filters</button></div>`;
   const day = Number(today().slice(8)), at = html`<i class="today" style="left:${((m - 1) + (day - .5) / new Date(Date.UTC(Number(today().slice(0, 4)), m, 0)).getUTCDate()) / 12 * 100}%"></i>`;
@@ -1945,7 +2036,15 @@ const actions = {
     toast(on ? 'Turning off. Waiting for the device to confirm.' : 'Water turned off.');
   },
   tool({ id }) { if (performance.now() - Plan.draggedAt > 80) Plan.setTool(id); },
-  deselect() { Plan.selected = null; Plan.draw(); },
+  deselect() { Plan.select(null); },
+  'close-fits'() { Plan.select(null); },
+  'all-fits'() { Plan.allFits = true; Plan.draw(); },
+  async 'plant-here'({ id }) {
+    const crop = S.crop.get(id), start = bestStart(crop), [plant] = await Plan.place([Plan.spot], id, start, null);
+    Plan.select(plant.id);
+    Plan.reveal('.stage');
+    toast(`${crop.name} ${start === 'seed' ? 'sown' : 'planted'}.`, { undo: async () => { await api('DELETE', `plants/${plant.id}`); await afterPlant(); } });
+  },
   'show-past'({ id }) { Plan.shown = Plan.shown === id ? null : id; Plan.draw(); },
   'all-past'() { Plan.allPast = true; Plan.draw(); },
   'add-past': pastDialog,
