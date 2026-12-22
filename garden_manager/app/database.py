@@ -148,8 +148,23 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_runs_entity ON water_runs(entity_id, started_at);
     CREATE UNIQUE INDEX idx_runs_one_active ON water_runs(entity_id) WHERE status = 'active';
     """,
-    # A deleted crop is kept, out of sight, while plants that have left their bed still refer to it.
+    # A deleted crop is kept, out of sight, while something that grew earlier still refers to it.
     "ALTER TABLE crops ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;",
+    """
+    -- What grew in a bed before it was drawn here, entered by hand for crop rotation.
+    CREATE TABLE past_crops (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        bed_id     INTEGER NOT NULL REFERENCES beds(id) ON DELETE CASCADE,
+        crop_id    TEXT NOT NULL REFERENCES crops(id) ON DELETE RESTRICT,
+        x_cm       REAL NOT NULL,
+        y_cm       REAL NOT NULL,
+        width_cm   REAL NOT NULL,
+        length_cm  REAL NOT NULL,
+        ended_on   TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_past_crops_bed ON past_crops(bed_id);
+    """,
 )
 
 CROP_MONTHS = ("sow_months", "transplant_months", "harvest_months")
@@ -167,11 +182,15 @@ FEED_COLUMNS = (
     "product", "feed_type", "dose_amount", "dose_unit", "dose_per", "dose_per_unit",
     "interval_days", "next_due", "bed_id", "crop_id", "notes",
 )
+PAST_CROP_COLUMNS = ("bed_id", "crop_id", "x_cm", "y_cm", "width_cm", "length_cm", "ended_on")
 ACTIVITY_COLUMNS = (
     "occurred_at", "type", "source", "title", "notes", "bed_id", "bed_name", "plant_id",
     "crop_id", "feed_id", "entity_id", "duration_min", "litres", "weight_g", "quantity",
     "external_key",
 )
+
+
+SETTLED_DAYS = 14  # a plant that was taken out sooner than this doesn't count for crop rotation
 
 
 class NotFound(LookupError):
@@ -435,7 +454,8 @@ class Database:
                 raise Conflict(f"{crop['name']} is still planted in {' and '.join(beds)}. Remove those plants first.")
             if conn.execute("SELECT 1 FROM feeds WHERE crop_id = ?", (crop_id,)).fetchone():
                 raise Conflict(f"{crop['name']} has a feeding schedule. Change or delete that first.")
-            if conn.execute("SELECT 1 FROM plants WHERE crop_id = ?", (crop_id,)).fetchone():
+            if conn.execute("SELECT crop_id FROM plants WHERE crop_id = :id UNION "
+                            "SELECT crop_id FROM past_crops WHERE crop_id = :id", {"id": crop_id}).fetchone():
                 conn.execute("DELETE FROM crop_links WHERE ? IN (crop_a, crop_b)", (crop_id,))
                 conn.execute("UPDATE crops SET is_deleted = 1 WHERE id = ?", (crop_id,))
             else:
@@ -632,6 +652,50 @@ class Database:
                         conn.execute("UPDATE plants SET log_id = NULL WHERE id = ?", (one["id"],))
                         self._recount_planting(conn, one["log_id"], one)
             return {"plant": self._plant(conn, plant_id), "affected": len(ids) if archive else 1}
+
+    # ------------------------------------------------------------------ crop rotation
+
+    _PAST_CROP_SELECT = (
+        "SELECT a.*, c.name AS crop_name, c.family, c.spacing_cm FROM past_crops a JOIN crops c ON c.id = a.crop_id "
+    )
+
+    def bed_history(self, bed_id: int) -> list[dict[str, Any]]:
+        """What grew in a bed before, newest first.
+
+        Plants that left on the same day make one entry with their spots. An entry that was made by
+        hand has an id and an area instead.
+        """
+        with self.connect() as conn:
+            self._get(conn, "beds", bed_id, "Bed")
+            plants = conn.execute(
+                "SELECT p.crop_id, c.name AS crop_name, c.family, c.spacing_cm, p.planted_on, "
+                "p.archived_on AS ended_on, p.x_cm, p.y_cm FROM plants p JOIN crops c ON c.id = p.crop_id "
+                "WHERE p.bed_id = ? AND p.archived_on >= DATE(p.planted_on, ?) ORDER BY p.id",
+                (bed_id, f"+{SETTLED_DAYS} days"),
+            ).fetchall()
+            by_hand = conn.execute(f"{self._PAST_CROP_SELECT} WHERE a.bed_id = ? ORDER BY a.id", (bed_id,)).fetchall()
+        entries: dict[Any, dict[str, Any]] = {}
+        for row in map(dict, plants):
+            spot = [row.pop("x_cm"), row.pop("y_cm")]
+            key = (row["crop_id"], row["planted_on"], row["ended_on"])
+            entries.setdefault(key, {"id": None, **row, "spots": [], "area": None})["spots"].append(spot)
+        return sorted([*entries.values(), *map(_past_crop_dict, by_hand)], key=lambda e: e["ended_on"], reverse=True)
+
+    def add_past_crop(self, bed_id: int, values: dict[str, Any]) -> dict[str, Any]:
+        with self.connect() as conn:
+            bed = self._get(conn, "beds", bed_id, "Bed")
+            self._crop(conn, values["crop_id"])
+            right, bottom = values["x_cm"] + values["width_cm"], values["y_cm"] + values["length_cm"]
+            if right > bed["width_cm"] or bottom > bed["length_cm"]:
+                raise Conflict("That area is outside the bed.")
+            past_id = self._insert(conn, "past_crops", (*PAST_CROP_COLUMNS, "created_at"),
+                                   {**values, "bed_id": bed_id, "created_at": utc_iso()})
+            return _past_crop_dict(conn.execute(f"{self._PAST_CROP_SELECT} WHERE a.id = ?", (past_id,)).fetchone())
+
+    def delete_past_crop(self, past_id: int) -> None:
+        with self.connect() as conn:
+            self._get(conn, "past_crops", past_id, "Earlier crop")
+            conn.execute("DELETE FROM past_crops WHERE id = ?", (past_id,))
 
     # ------------------------------------------------------------------ feeds
 
@@ -848,6 +912,12 @@ def _plant_dict(row: sqlite3.Row) -> dict[str, Any]:
     plant["harvest_from"] = start.isoformat()
     plant["harvest_to"] = (start + timedelta(days=harvest_days)).isoformat()
     return plant
+
+
+def _past_crop_dict(row: sqlite3.Row) -> dict[str, Any]:
+    entry = {k: row[k] for k in ("id", "crop_id", "crop_name", "family", "spacing_cm", "ended_on")}
+    area = {k: row[k] for k in ("x_cm", "y_cm", "width_cm", "length_cm")}
+    return {**entry, "planted_on": None, "spots": None, "area": area}
 
 
 def format_dose(feed: dict[str, Any]) -> str:

@@ -46,6 +46,7 @@ SETTLE = timedelta(minutes=2)
 HA_STARTING = "Home Assistant is still starting."
 MM_PER_UNIT = {"in": 25.4, "cm": 10.0}
 DEFAULT_RAIN_MM = 5.0
+DEFAULT_ROTATION_YEARS = 3
 DEFAULT_OPTIONS = {"climate_zone": DEFAULT_ZONE, "notification_service": "", "default_unit": "metric"}
 
 log = logging.getLogger("garden_manager")
@@ -146,6 +147,19 @@ class PlantEdit(Model):
     planted_on: Day
     variety: str = Field(max_length=80)
     notes: Notes
+
+
+class PastCropIn(Model):
+    crop_id: str
+    ended_on: Day
+    x_cm: float = Field(ge=0)
+    y_cm: float = Field(ge=0)
+    width_cm: float = Field(gt=0)
+    length_cm: float = Field(gt=0)
+
+
+class RotationSettings(Model):
+    years: int = Field(default=DEFAULT_ROTATION_YEARS, ge=0, le=10)  # 0 means no warnings
 
 
 class HarvestIn(Model):
@@ -923,6 +937,28 @@ def create_app(db: Database | None = None, ha: HAClient | None = None,
     @app.delete("/api/plants/{plant_id}", status_code=204)
     def delete_plant(plant_id: int) -> None:
         db.delete_plant(plant_id)
+
+    # ---------------------------------------------------------------- crop rotation
+
+    @app.get("/api/beds/{bed_id}/history")
+    def bed_history(bed_id: int) -> dict[str, Any]:
+        years = RotationSettings.model_validate(db.get_setting("rotation", {})).years
+        return {"years": years, "crops": db.bed_history(bed_id)}
+
+    @app.post("/api/beds/{bed_id}/history", status_code=201)
+    def add_past_crop(bed_id: int, crop: PastCropIn) -> dict[str, Any]:
+        if crop.ended_on > garden.today():
+            raise Conflict("That date is in the future.")
+        return db.add_past_crop(bed_id, crop.model_dump(mode="json"))
+
+    @app.delete("/api/history/{past_id}", status_code=204)
+    def delete_past_crop(past_id: int) -> None:
+        db.delete_past_crop(past_id)
+
+    @app.put("/api/rotation")
+    def set_rotation(settings: RotationSettings) -> dict[str, int]:
+        db.set_setting("rotation", settings.model_dump())
+        return settings.model_dump()
 
     # ---------------------------------------------------------------- feeding
 

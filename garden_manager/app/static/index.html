@@ -207,7 +207,7 @@ input[type=checkbox], input[type=radio] { width: 18px; height: 18px; margin: 0; 
 .stage { position: relative; }
 .plan-bar { display: flex; align-items: center; gap: 12px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--line); min-height: 60px; }
 .plan-bar p { flex: 1; font-size: 14px; }
-.plan-bar .good { color: var(--good); } .plan-bar .bad { color: var(--bad); } .plan-bar .close { color: var(--warn); }
+:is(.plan-bar, .checks) .good { color: var(--good); } :is(.plan-bar, .checks) .bad { color: var(--bad); } :is(.plan-bar, .checks) .close { color: var(--warn); }
 #plan { padding: 8px; display: flex; justify-content: center; outline-offset: -4px; }
 #plan svg { display: block; user-select: none; -webkit-user-select: none; }
 #plan.placing { touch-action: none; cursor: crosshair; }
@@ -218,6 +218,13 @@ input[type=checkbox], input[type=radio] { width: 18px; height: 18px; margin: 0; 
 .pairs .icon { width: 18px; height: 18px; margin-top: 1px; }
 .pairs .good .icon { color: var(--good); } .pairs .bad .icon { color: var(--bad); } .pairs .close .icon { color: var(--warn); }
 .stack { display: grid; gap: 8px; }
+.earlier { list-style: none; margin: 8px 0 0; padding: 0; }
+.earlier li { display: flex; align-items: center; } .earlier .icon-btn { width: 30px; height: 30px; opacity: .55; } .earlier .icon-btn:is(:hover, :focus-visible) { opacity: 1; }
+.earlier .line {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; margin-left: -8px; padding: 5px 8px; border: 0; border-radius: 8px; background: none;
+  font-size: 14px; text-align: left; cursor: pointer;
+}
+.earlier .line:hover { background: var(--hover); } .earlier .line[aria-pressed=true] { background: var(--warn-soft); }
 
 /* Bed drawing */
 .d-timber { fill: var(--timber); stroke: var(--timber-dark); }
@@ -225,6 +232,7 @@ input[type=checkbox], input[type=radio] { width: 18px; height: 18px; margin: 0; 
 .d-soil { fill: var(--soil); }
 .d-grid { stroke: var(--soil-ink); stroke-opacity: .13; }
 .d-grid.major { stroke-opacity: .3; }
+.d-hatch, .d-past { stroke: var(--warn); } .d-past { opacity: .55; }
 .d-rule { stroke: var(--ink2); } .d-text { fill: var(--ink2); }
 .plant { cursor: grab; outline: none; touch-action: none; }
 .plant .reach { fill: var(--f); fill-opacity: .2; stroke: color-mix(in srgb, var(--f) 80%, var(--soil-ink)); }
@@ -414,6 +422,7 @@ const ICONS = {
   back: 'M15.41,16.58L10.83,12L15.41,7.41L14,6L8,12L14,18L15.41,16.58Z',
   home: 'M21.8,13H20V21H13V17.67L15.79,14.88L16.5,15C17.66,15 18.6,14.06 18.6,12.9C18.6,11.74 17.66,10.8 16.5,10.8A2.1,2.1 0 0,0 14.4,12.9L14.5,13.61L13,15.13V9.65C13.66,9.29 14.1,8.6 14.1,7.8A2.1,2.1 0 0,0 12,5.7A2.1,2.1 0 0,0 9.9,7.8C9.9,8.6 10.34,9.29 11,9.65V15.13L9.5,13.61L9.6,12.9A2.1,2.1 0 0,0 7.5,10.8A2.1,2.1 0 0,0 5.4,12.9A2.1,2.1 0 0,0 7.5,15L8.21,14.88L11,17.67V21H4V13H2.25C1.83,13 1.42,13 1.42,12.79C1.43,12.57 1.85,12.15 2.28,11.72L11,3C11.33,2.67 11.67,2.33 12,2.33C12.33,2.33 12.67,2.67 13,3L17,7V6H19V9L21.78,11.78C22.18,12.18 22.59,12.59 22.6,12.8C22.6,13 22.2,13 21.8,13M7.5,12A0.9,0.9 0 0,1 8.4,12.9A0.9,0.9 0 0,1 7.5,13.8A0.9,0.9 0 0,1 6.6,12.9A0.9,0.9 0 0,1 7.5,12M16.5,12C17,12 17.4,12.4 17.4,12.9C17.4,13.4 17,13.8 16.5,13.8A0.9,0.9 0 0,1 15.6,12.9A0.9,0.9 0 0,1 16.5,12M12,6.9C12.5,6.9 12.9,7.3 12.9,7.8C12.9,8.3 12.5,8.7 12,8.7C11.5,8.7 11.1,8.3 11.1,7.8C11.1,7.3 11.5,6.9 12,6.9Z',
   bell: 'M10 21H14C14 22.1 13.1 23 12 23S10 22.1 10 21M21 19V20H3V19L5 17V11C5 7.9 7 5.2 10 4.3V4C10 2.9 10.9 2 12 2S14 2.9 14 4V4.3C17 5.2 19 7.9 19 11V17L21 19M17 11C17 8.2 14.8 6 12 6S7 8.2 7 11V18H17V11Z',
+  history: 'M13.5,8H12V13L16.28,15.54L17,14.33L13.5,12.25V8M13,3A9,9 0 0,0 4,12H1L4.96,16.03L9,12H6A7,7 0 0,1 13,5A7,7 0 0,1 20,12A7,7 0 0,1 13,19C11.07,19 9.32,18.21 8.06,16.94L6.64,18.36C8.27,20 10.5,21 13,21A9,9 0 0,0 22,12A9,9 0 0,0 13,3',
   link: 'M10.59,13.41C11,13.8 11,14.44 10.59,14.83C10.2,15.22 9.56,15.22 9.17,14.83C7.22,12.88 7.22,9.71 9.17,7.76V7.76L12.71,4.22C14.66,2.27 17.83,2.27 19.78,4.22C21.73,6.17 21.73,9.34 19.78,11.29L18.29,12.78C18.3,11.96 18.17,11.14 17.89,10.36L18.36,9.88C19.54,8.71 19.54,6.81 18.36,5.64C17.19,4.46 15.29,4.46 14.12,5.64L10.59,9.17C9.41,10.34 9.41,12.24 10.59,13.41M13.41,9.17C13.8,8.78 14.44,8.78 14.83,9.17C16.78,11.12 16.78,14.29 14.83,16.24V16.24L11.29,19.78C9.34,21.73 6.17,21.73 4.22,19.78C2.27,17.83 2.27,14.66 4.22,12.71L5.71,11.22C5.7,12.04 5.83,12.86 6.11,13.65L5.64,14.12C4.46,15.29 4.46,17.19 5.64,18.36C6.81,19.54 8.71,19.54 9.88,18.36L13.41,14.83C14.59,13.66 14.59,11.76 13.41,10.59C13,10.2 13,9.56 13.41,9.17Z',
   power: 'M16.56,5.44L15.11,6.89C16.84,7.94 18,9.83 18,12A6,6 0 0,1 12,18A6,6 0 0,1 6,12C6,9.83 7.16,7.94 8.88,6.88L7.44,5.44C5.36,6.88 4,9.28 4,12A8,8 0 0,0 12,20A8,8 0 0,0 20,12C20,9.28 18.64,6.88 16.56,5.44M13,3H11V13H13',
 };
@@ -470,13 +479,14 @@ async function api(method, path, body) {
   const data = await response.json().catch(() => null);
   if (response.ok && data !== null) return data;
   if (response.status === 401) throw new Error('Your Home Assistant session has ended. Reload the page to continue.');
-  throw new Error(typeof data?.detail === 'string' ? data.detail : `Something went wrong (error ${response.status}). Try again.`);
+  throw Object.assign(new Error(typeof data?.detail === 'string' ? data.detail : `Something went wrong (error ${response.status}). Try again.`), { status: response.status });
 }
 
 const S = {
   status: null, crops: [], crop: new Map(), beds: [], feeds: [], water: null, dash: null,
   log: { items: [], next: null, bed: '', type: '', turn: 0, busy: false },
   plants: [], planner: { search: '', family: '', now: false }, harvests: [], period: '',
+  past: { years: 3, crops: [] },  // what grew earlier in the bed that is open
   lost: null,  // why the page can't be kept up to date, or null
 };
 
@@ -504,6 +514,12 @@ const load = {
     } while (turn !== Plan.turn);  // something was moved or planted meanwhile
     await load.unknown(plants);
     S.plants = plants.filter(p => S.crop.has(p.crop_id));
+  },
+  async past(bed) {
+    try { S.past = await api('GET', `beds/${bed}/history`); } catch (error) {
+      if (!(error.status < 500)) throw error;
+      S.past = { years: 3, crops: [] };  // the bed is gone, which its page explains
+    }
   },
   async feeds() {
     const feeds = await api('GET', 'feeds');
@@ -794,6 +810,18 @@ function pairsIn(plants) {
   return [...pairs.values()].sort((a, b) => order[a.kind] - order[b.kind]);
 }
 
+const yearsBefore = (day, years) => `${String(Number(day.slice(0, 4)) - years).padStart(4, '0')}${day.slice(4)}`;
+/** Earlier crops of this family in the open bed that are too recent for it to return on this day. */
+const tooSoon = (name, day) => S.past.crops.filter(e => e.family === name && e.ended_on <= day && e.ended_on > yearsBefore(day, S.past.years));
+const toArea = (area, { x_cm: x, y_cm: y }) => Math.hypot(Math.max(area.x_cm - x, 0, x - area.x_cm - area.width_cm), Math.max(area.y_cm - y, 0, y - area.y_cm - area.length_cm));
+
+/** Which of those grew where this plant stands, or would stand. The latest comes first. */
+function grewHere(plant, day = plant.planted_on) {
+  const crop = S.crop.get(plant.crop_id), radius = crop.spacing_cm / 2;
+  return tooSoon(crop.family, day).filter(e => e.area ? toArea(e.area, plant) < radius * .9
+    : e.spots.some(([x, y]) => Math.hypot(plant.x_cm - x, plant.y_cm - y) < (radius + e.spacing_cm / 2) * .9));
+}
+
 function growth(plant) {
   const total = daysBetween(plant.planted_on, plant.harvest_from);
   return Math.max(0, Math.min(1, daysBetween(plant.planted_on, today()) / Math.max(1, total)));
@@ -827,7 +855,7 @@ function plantLabel(plant, near) {
 }
 
 /** Draw a bed to scale. One SVG unit is one centimetre. */
-function drawBed(bed, plants, scale, { thumb, selected } = {}) {
+function drawBed(bed, plants, scale, { thumb, selected, past = [] } = {}) {
   const px = 1 / scale, W = bed.width_cm, L = bed.length_cm;
   const wall = thumb ? 4 : 5, left = thumb ? wall : wall + 56 * px, top = thumb ? wall : wall + 24 * px, end = wall + (thumb ? 0 : 6 * px);
   const width = W + left + end, height = L + top + end;
@@ -849,6 +877,10 @@ function drawBed(bed, plants, scale, { thumb, selected } = {}) {
     ${[[-wall, -wall], [W, -wall], [-wall, L], [W, L]].map(([x, y]) => html`<rect class="d-post" x="${x}" y="${y}" width="${wall}" height="${wall}" rx="1"/>`)}
     <rect class="d-soil" width="${W}" height="${L}"/>
     ${!thumb && html`${lines(W, GRID, true)}${lines(L, GRID, false)}${ruler(W, false)}${ruler(L, true)}`}
+    ${past.length > 0 && html`<clipPath id="in-bed"><rect width="${W}" height="${L}"/></clipPath>
+      <pattern id="hatch" width="${8 * px}" height="${8 * px}" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line class="d-hatch" y2="${8 * px}" stroke-width="${5 * px}"/></pattern>
+      <g class="d-past" fill="url(#hatch)" stroke-width="${1.5 * px}" clip-path="url(#in-bed)">${past.map(e => e.area ? html`<rect x="${e.area.x_cm}" y="${e.area.y_cm}" width="${e.area.width_cm}" height="${e.area.length_cm}"/>`
+        : e.spots.map(([x, y]) => html`<circle cx="${x}" cy="${y}" r="${Math.max(e.spacing_cm, GRID) / 2}"/>`))}</g>`}
     ${chosen && ties(chosen, neighbours(chosen, plants), px)}
     ${thumb && html`<clipPath id="soil-${bed.id}"><rect width="${W}" height="${L}"/></clipPath>`}
     <g${thumb && html` clip-path="url(#soil-${bed.id})"`}>${plants.map(p => {
@@ -876,14 +908,16 @@ const Plan = {
   bed: null, scale: 2, tool: null, selected: null, method: 'seedling', search: '',
   date: null,  // null stands for today, whichever day that is when something gets planted
   hover: null, row: null, drag: null, keys: null, draggedAt: -1000,
+  shown: null, allPast: false,  // the earlier crop that is marked on the plan, and whether the whole list is open
   moves: [], saving: null,  // moves that still have to be saved, oldest first, and the job that does it
   turn: 0,  // counts changes to the plants, so that an older list isn't put over them
 
   get plants() { return S.plants.filter(p => p.bed_id === this.bed?.id); },
   get step() { return Math.ceil(S.crop.get(this.tool).spacing_cm / GRID) * GRID; },
+  get day() { return this.date ?? today(); },
 
   open(bed) {
-    if (this.bed?.id !== bed.id) Object.assign(this, { tool: null, selected: null, keys: null, date: null });
+    if (this.bed?.id !== bed.id) Object.assign(this, { tool: null, selected: null, keys: null, date: null, shown: null, allPast: false });
     if (!S.crops.some(c => c.id === this.tool)) this.tool = null;  // deleted since it was picked
     this.bed = bed;
   },
@@ -911,7 +945,8 @@ const Plan = {
     if (!box || !this.bed) return;
     const room = Math.max(220, box.clientWidth - 16 - 66), tall = Math.max(320, Math.min(innerHeight * .7, 760));
     this.scale = Math.max(.35, Math.min(room / (this.bed.width_cm + 10), tall / (this.bed.length_cm + 10), 5));
-    paint(box, drawBed(this.bed, this.plants, this.scale, { selected: this.selected }));
+    const past = this.tool ? tooSoon(S.crop.get(this.tool).family, this.day) : this.earlier().find(line => line.key === this.shown)?.entries;
+    paint(box, drawBed(this.bed, this.plants, this.scale, { selected: this.selected, past }));
     box.classList.toggle('placing', Boolean(this.tool));
     box.tabIndex = this.tool ? 0 : -1;
     paint($('#inspector'), this.inspector());
@@ -925,35 +960,68 @@ const Plan = {
     const show = (plant, near) => html`<g class="ghost">${ties(plant, near, 1 / this.scale)}<g class="plant fam${family(S.crop.get(plant.crop_id).family).slot}${verdict(near) && ` is-${verdict(near)}`}"
       transform="translate(${plant.x_cm} ${plant.y_cm})">${plantMarks(plant, this.scale, { near, ghost: true })}</g></g>`;
     if (this.tool) {
-      const spots = this.spots(), near = [];
+      const spots = this.spots(), near = [], before = [];
       layer.innerHTML = put(spots.map(spot => {
         const plant = { ...spot, id: 0, crop_id: this.tool }, found = neighbours(plant, this.plants);
         near.push(...found);
+        before.push(...grewHere(plant, this.day));
         return show(plant, found);
       }));
-      message = near.length ? this.describe(near) : this.row && spots.length > 1 ? html`Let go to plant ${plural(spots.length, 'plant')} in a row.` : '';
+      message = near.length || before.length ? this.describe(near, before, S.crop.get(this.tool)) : this.row && spots.length > 1 ? html`Let go to plant ${plural(spots.length, 'plant')} in a row.` : '';
       if (!spots.length && (this.hover || this.row)) message = html`<span class="bad">Something is already planted there.</span>`;
     } else if (this.drag?.moved) {
       const plant = { ...this.drag.plant, x_cm: this.drag.to.x_cm, y_cm: this.drag.to.y_cm };
-      const near = neighbours(plant, this.plants);
+      const near = neighbours(plant, this.plants), before = grewHere(plant);
       layer.innerHTML = put(show(plant, near));
-      message = this.taken(plant, plant.id) ? html`<span class="bad">Something is already planted there.</span>` : near.length ? this.describe(near) : html`Let go to move ${plant.crop_name}.`;
+      message = this.taken(plant, plant.id) ? html`<span class="bad">Something is already planted there.</span>` : near.length || before.length ? this.describe(near, before, S.crop.get(plant.crop_id)) : html`Let go to move ${plant.crop_name}.`;
     } else layer.innerHTML = '';
     paint($('#plan-says'), message || this.hint());
   },
 
-  describe(near) {
+  describe(near, before = [], crop) {
+    const last = before.reduce((a, b) => a && a.ended_on >= b.ended_on ? a : b, null);
     const names = kind => [...new Set(near.filter(n => n.kind === kind).map(n => n.plant.crop_name))].join(', ');
     const tight = near.find(n => n.close);
     return html`${names('bad') && html`<span class="bad">Keep away from ${names('bad')}. </span>`}
       ${tight && html`<span class="close">Too close to ${tight.plant.crop_name}: ${unit.short(tight.distance)} apart, needs ${unit.short(tight.reach)}. </span>`}
+      ${last && html`<span class="close">${last.crop_name}${last.crop_id !== crop.id && ', from the same family,'} grew here until ${fmtDay(last.ended_on)}. </span>`}
       ${names('good') && html`<span class="good">Good next to ${names('good')}.</span>`}` ;
   },
 
   hint() {
     if (!this.tool) return this.plants.length ? 'Select a plant for details, or drag it to move.' : `Choose a crop, then ${tapWord.toLowerCase()} the bed to plant it.`;
     const crop = S.crop.get(this.tool);
-    return html`${tapWord} to plant ${crop.name}, ${unit.short(crop.spacing_cm)} apart. Drag to plant a row.`;
+    const [last] = tooSoon(crop.family, this.day);
+    return html`${tapWord} to plant ${crop.name}, ${unit.short(crop.spacing_cm)} apart. Drag to plant a row.
+      ${last && html` <span class="close">The same family grew in the shaded part until ${fmtDay(last.ended_on)}.</span>`}`;
+  },
+
+  /** Earlier crops, one line for each planting, as its plants may have left on different days. */
+  earlier() {
+    const lines = new Map();
+    for (const e of S.past.crops) {
+      const key = e.id ? `hand${e.id}` : `${e.crop_id}/${e.planted_on}`;
+      if (lines.has(key)) lines.get(key).entries.push(e); else lines.set(key, { ...e, key, entries: [e] });
+    }
+    return [...lines.values()];
+  },
+
+  rotation() {
+    const clashes = new Map(), lines = this.earlier(), short = this.allPast ? lines : lines.slice(0, 5);
+    for (const plant of this.plants) {
+      const [last] = grewHere(plant), key = last && `${plant.crop_id}/${last.crop_id}`;
+      if (last && !(clashes.get(key)?.last.ended_on >= last.ended_on)) clashes.set(key, { name: plant.crop_name, last });
+    }
+    const count = line => line.entries.reduce((n, e) => n + (e.spots?.length ?? 0), 0);
+    return html`<div class="pane"><h2>Crop rotation</h2>
+      ${clashes.size > 0 && html`<ul class="pairs">${[...clashes.values()].map(({ name, last }) => html`<li class="close">${icon('alert')}<span>${name} is where ${last.crop_name === name ? 'it' : last.crop_name} grew until ${fmtDay(last.ended_on)}</span></li>`)}</ul>`}
+      ${lines.length ? html`<ul class="earlier">${short.map(line => html`<li><button type="button" class="line" data-act="show-past" data-id="${line.key}" aria-pressed="${yes(this.shown === line.key)}" title="Show where it grew">${familyDot(line.family)}
+          <span>${line.crop_name}${count(line) > 1 && ` × ${count(line)}`} <span class="muted small">until ${fmtDay(line.ended_on)}</span></span></button>
+          ${line.id && html`<button type="button" class="icon-btn" data-act="delete-past" data-id="${line.id}" aria-label="Delete ${line.crop_name}, until ${fmtDay(line.ended_on)}">${icon('trash')}</button>`}</li>`)}</ul>
+          ${short.length < lines.length && html`<button type="button" class="btn quiet" data-act="all-past">Show all ${lines.length}</button>`}`
+        : html`<p class="muted small" style="margin-top:6px">Plants that grew here for two weeks or more are listed once you remove them.</p>`}
+      <button type="button" class="btn quiet" data-act="add-past" style="margin-left:-10px">${icon('plus')}Add an earlier crop</button>
+      ${lines.length > 0 && field('Warn if the same family returns', html`<select id="rotation-years" data-change="rotation-years" style="font-size:14px;min-height:36px;padding:5px 10px">${options([[0, 'Never'], ...[1, 2, 3, 4, 5].map(n => [n, `Within ${plural(n, 'year')}`])], S.past.years)}</select>`)}</div>`;
   },
 
   inspector() {
@@ -966,9 +1034,10 @@ const Plan = {
             : html`<p class="muted small" style="margin-top:6px">${this.plants.length ? 'No companions or conflicts between plants that touch.' : 'Companions and conflicts appear here once plants sit side by side.'}</p>`}</div>
         ${kin.length > 0 && html`<div class="pane"><h2>Plant families</h2><ul class="pairs">${kin.sort().map(name => html`<li>${familyDot(name)}<span>${family(name).label}
           <span class="muted small">${[...new Set(this.plants.filter(p => S.crop.get(p.crop_id).family === name).map(p => p.crop_name))].join(', ')}</span></span></li>`)}</ul></div>`}
+        ${this.rotation()}
         ${this.bed.notes && html`<div class="pane"><h2>Bed notes</h2><p class="small" style="margin-top:6px;white-space:pre-line">${this.bed.notes}</p></div>`}`;
     }
-    const near = neighbours(plant, this.plants), days = daysBetween(plant.planted_on, today()), left = daysBetween(today(), plant.harvest_from);
+    const near = neighbours(plant, this.plants), before = grewHere(plant), days = daysBetween(plant.planted_on, today()), left = daysBetween(today(), plant.harvest_from);
     return html`<div class="pane"><div class="split"><h2>${plant.crop_name}</h2>
         <button class="icon-btn" data-act="deselect" aria-label="Close plant details">${icon('close')}</button></div>
         ${plant.variety && html`<p class="muted">${plant.variety}</p>`}
@@ -979,7 +1048,7 @@ const Plan = {
             <span class="muted small">${left > 0 ? `Estimated, starts ${relDay(plant.harvest_from)}` : today() <= plant.harvest_to ? 'Should be ready now' : 'Past its usual window'}</span></dd>
           <dt>Position</dt><dd>${unit.short(plant.x_cm)} across, ${unit.short(plant.y_cm)} down</dd>
           <dt>Notes</dt><dd style="white-space:pre-line">${plant.notes || html`<span class="muted">None</span>`}</dd></dl>
-        ${near.length > 0 && html`<p class="small" style="margin-top:10px">${this.describe(near)}</p>`}</div>
+        ${near.length + before.length > 0 && html`<p class="small checks" style="margin-top:10px">${this.describe(near, before, S.crop.get(plant.crop_id))}</p>`}</div>
       <div class="pane stack">
         <button class="btn main" data-act="harvest" data-id="${plant.id}">${icon('basket')}Log harvest</button>
         <button class="btn" data-act="edit-plant" data-id="${plant.id}">${icon('pencil')}Edit details and notes</button>
@@ -1314,7 +1383,7 @@ const bedWater = () => {
 };
 
 const bedPage = {
-  title: 'Beds', live: true, load: () => Promise.all([load.beds(), load.plants(), load.water(), load.crops()]),
+  title: 'Beds', live: true, load: ({ id }) => Promise.all([load.beds(), load.plants(), load.water(), load.crops(), load.past(id)]),
   /** Someone may have deleted this bed, or changed it, on another device. */
   stale() {
     const bed = S.beds.find(b => b.id === Plan.bed?.id), facts = b => JSON.stringify([b.name, b.width_cm, b.length_cm, b.orientation, b.sun, b.notes]);
@@ -1716,7 +1785,7 @@ function calcDialog(id) {
 const plantedTogether = plant => S.plants.filter(p => p.bed_id === plant.bed_id && p.crop_id === plant.crop_id && p.planted_on === plant.planted_on && p.method === plant.method).length;
 const groupCheck = (plant, text) => plantedTogether(plant) > 1 && html`<label class="check"><input type="checkbox" name="group"><span>${text} all ${plantedTogether(plant)} ${plant.crop_name} plants from ${fmtDay(plant.planted_on)}</span></label>`;
 const findPlant = id => S.plants.find(p => p.id === Number(id));
-const afterPlant = async () => { await load.plants(); if (!findPlant(Plan.selected)) Plan.selected = null; Plan.draw(); };
+const afterPlant = async () => { await Promise.all([load.plants(), load.past(Plan.bed.id)]); if (!findPlant(Plan.selected)) Plan.selected = null; Plan.draw(); };
 
 /** Choose what was picked, for when no plant has been selected on a plan. */
 const harvestPicker = () => {
@@ -1754,6 +1823,24 @@ const removeDialog = plant => openDialog({
   body: html`<p>It leaves the plan but stays in your activity log.</p>${field('Reason', html`<input name="reason" maxlength="200" placeholder="Bolted, disease, end of season">`, 'Optional')}${groupCheck(plant, 'Remove')}`,
   async onSubmit(v) { await api('POST', `plants/${plant.id}/remove`, { reason: v.reason, group: Boolean(v.group) }); await afterPlant(); toast('Removed from the bed.'); },
 });
+
+const pastDialog = () => {
+  const bed = Plan.bed, W = bed.width_cm, L = bed.length_cm;
+  const areas = { all: [0, 0, W, L], left: [0, 0, W / 2, L], right: [W / 2, 0, W / 2, L], top: [0, 0, W, L / 2], bottom: [0, L / 2, W, L / 2] };
+  return openDialog({
+    title: 'Add an earlier crop', submit: 'Add crop',
+    body: html`<p class="muted">Garden Manager uses it to warn you when the same plant family would return to a spot too soon.</p>
+      <div class="row">${field('Crop', html`<select name="crop_id" required autofocus>${options([['', 'Choose a crop'], ...S.crops.map(c => [c.id, c.name])])}</select>`)}
+        ${field('Finished around', html`<input name="ended_on" type="date" min="2000-01-01" max="${today()}" required>`)}</div>
+      ${field(`Where in ${bed.name}`, html`<select name="area">${options([['all', 'The whole bed'], ['left', 'Left half'], ['right', 'Right half'], ['top', 'Top half'], ['bottom', 'Bottom half']])}</select>`)}`,
+    async onSubmit(v) {
+      const [x_cm, y_cm, width_cm, length_cm] = areas[v.area], { id } = await api('POST', `beds/${bed.id}/history`, { crop_id: v.crop_id, ended_on: v.ended_on, x_cm, y_cm, width_cm, length_cm });
+      await load.past(bed.id);
+      Plan.shown = `hand${id}`;
+      Plan.draw();
+    },
+  });
+};
 
 const plantDialog = plant => openDialog({
   title: `Edit ${plant.crop_name}`,
@@ -1859,6 +1946,16 @@ const actions = {
   },
   tool({ id }) { if (performance.now() - Plan.draggedAt > 80) Plan.setTool(id); },
   deselect() { Plan.selected = null; Plan.draw(); },
+  'show-past'({ id }) { Plan.shown = Plan.shown === id ? null : id; Plan.draw(); },
+  'all-past'() { Plan.allPast = true; Plan.draw(); },
+  'add-past': pastDialog,
+  async 'delete-past'({ id }) {
+    const { crop_id, ended_on, area } = found(S.past.crops.find(e => e.id === Number(id))), bed = Plan.bed.id;
+    const refresh = async () => { await load.past(bed); Plan.draw(); };
+    await api('DELETE', `history/${id}`);
+    await refresh();
+    toast('Earlier crop deleted.', { undo: async () => { await api('POST', `beds/${bed}/history`, { crop_id, ended_on, ...area }); await refresh(); } });
+  },
   harvest: ({ id }) => harvestDialog(found(findPlant(id))),
   'pick-harvest': harvestPicker,
   'edit-plant': ({ id }) => plantDialog(found(findPlant(id))),
@@ -1873,6 +1970,7 @@ const actions = {
 const changes = {
   async 'log-bed'(value) { S.log.bed = value; await load.log(); paint($('#log'), logList()); },
   async 'log-type'(value) { S.log.type = value; await load.log(); paint($('#log'), logList()); },
+  async 'rotation-years'(value) { S.past.years = (await api('PUT', 'rotation', { years: Number(value) })).years; Plan.draw(); },
   period(value) { S.period = value; return show(); },
   'planner-family'(value) { S.planner.family = value; paint($('#gantt'), gantt()); },
   'palette-pick'(value) { if (value !== (Plan.tool ?? '')) Plan.setTool(value || Plan.tool); },
@@ -1896,7 +1994,7 @@ document.addEventListener('change', event => {
   const { change } = event.target.dataset;
   if (change) attempt(async () => changes[change](event.target.value));
   if (event.target.name === 'method' && event.target.closest('#plant-as')) Plan.method = event.target.value;
-  if (event.target.id === 'plant-date') Plan.date = event.target.value === today() ? null : event.target.value || null;
+  if (event.target.id === 'plant-date') { Plan.date = event.target.value === today() ? null : event.target.value || null; Plan.draw(); }
 });
 document.addEventListener('input', event => inputs[event.target.dataset.input]?.(event.target.value));
 
@@ -1974,7 +2072,7 @@ function paintStatus() {
 async function show() {
   const at = route(), own = ++visit;
   const moved = page !== at.page;
-  await at.page.load();
+  await at.page.load(at);
   if (own !== visit) return;  // the person has already gone elsewhere
   reached();
   if (drawnOn !== today()) Plan.date = null;

@@ -227,6 +227,84 @@ def test_deleting_a_bed_keeps_its_history(client, bed):
     assert entry["bed_id"] is None and entry["bed_label"] == "North bed"
 
 
+# ---------------------------------------------------------------- crop rotation
+
+
+def ago(days):
+    return (TODAY - timedelta(days=days)).isoformat()
+
+
+def history(client, bed):
+    return client.get(f"/api/beds/{bed['id']}/history").json()
+
+
+def leave(client, bed, crop, planted, gone, **extra):
+    """Something that grew in the bed and was taken out again, both given in days ago."""
+    rows = plant(client, bed, crop, planted_on=ago(planted), **extra).json()
+    with client.app.state.garden.db.connect() as conn:
+        conn.executemany("UPDATE plants SET archived_on = ? WHERE id = ?", [(ago(gone), r["id"]) for r in rows])
+    return rows
+
+
+def test_bed_history_comes_from_plants_that_were_removed(client, bed):
+    assert history(client, bed) == {"years": 3, "crops": []}
+    leave(client, bed, "tomato", 400, 200, spots=((30, 30), (30, 90)))
+    leave(client, bed, "carrot", 150, 20, spots=((60, 30),))
+    leave(client, bed, "tomato", 400, 180, spots=((80, 30),))  # one of the same planting lasted longer
+    plant(client, bed, "beans", spots=((50, 60),), planted_on=ago(60))
+    carrot, late, tomato = history(client, bed)["crops"]
+    assert (carrot["crop_name"], carrot["family"], carrot["ended_on"]) == ("Carrot", "Apiaceae", ago(20))
+    assert tomato["spots"] == [[30, 30], [30, 90]] and tomato["planted_on"] == ago(400) and tomato["area"] is None
+    assert late["spots"] == [[80, 30]] and (late["crop_id"], late["spacing_cm"]) == ("tomato", 60)
+    assert client.get("/api/beds/999/history").status_code == 404
+
+
+def test_short_and_planned_plantings_do_not_count_for_rotation(client, bed):
+    leave(client, bed, "tomato", 13, 0)
+    assert history(client, bed)["crops"] == []
+    leave(client, bed, "basil", 14, 0, spots=((60, 60),))
+    assert [e["crop_id"] for e in history(client, bed)["crops"]] == ["basil"]
+    ahead = plant(client, bed, "beans", spots=((80, 90),), planted_on=ago(-20)).json()[0]
+    client.post(f"/api/plants/{ahead['id']}/remove", json={})
+    assert len(history(client, bed)["crops"]) == 1
+
+
+def test_earlier_crops_can_be_entered_by_hand(client, bed):
+    half = {"crop_id": "potato", "ended_on": ago(300), "x_cm": 50, "y_cm": 0, "width_cm": 50, "length_cm": 120}
+    path = f"/api/beds/{bed['id']}/history"
+    added = client.post(path, json=half).json()
+    assert added["family"] == "Solanaceae" and added["spots"] is None and added["area"]["x_cm"] == 50
+    leave(client, bed, "carrot", 500, 400)
+    assert [e["crop_id"] for e in history(client, bed)["crops"]] == ["potato", "carrot"], "in one list, newest first"
+    for change, status in (({"ended_on": ago(-1)}, 409), ({"width_cm": 51}, 409), ({"length_cm": 0}, 422), ({"x_cm": -1}, 422),
+                           ({"crop_id": "nope"}, 404), ({"ended_on": "0026-01-01"}, 422)):
+        assert client.post(path, json=half | change).status_code == status, change
+    assert client.post("/api/beds/999/history", json=half).status_code == 404
+    assert client.delete(f"/api/history/{added['id']}").status_code == 204
+    assert client.delete(f"/api/history/{added['id']}").status_code == 404
+    assert client.get("/api/activity?type=note").json()["items"] == [], "it isn't something that happened today"
+    client.post(path, json=half)
+    assert client.delete(f"/api/beds/{bed['id']}").status_code == 204
+
+
+def test_rotation_years(client, bed):
+    assert client.put("/api/rotation", json={"years": 0}).json() == {"years": 0}
+    assert history(client, bed)["years"] == 0
+    assert client.put("/api/rotation", json={"years": 11}).status_code == 422
+    assert client.put("/api/rotation", json={"years": 4}).status_code == 200 and history(client, bed)["years"] == 4
+
+
+def test_crop_with_a_past_can_be_deleted(client, bed):
+    body = {"name": "Okra", "family": "Malvaceae", "spacing_cm": 45, "days_to_maturity": 65, "sun": "Full Sun",
+            "water_needs": "Medium"}
+    okra = client.post("/api/crops", json=body).json()["id"]
+    client.post(f"/api/beds/{bed['id']}/history", json={
+        "crop_id": okra, "ended_on": ago(300), "x_cm": 0, "y_cm": 0, "width_cm": 100, "length_cm": 120})
+    assert client.delete(f"/api/crops/{okra}").status_code == 204
+    entry, = history(client, bed)["crops"]
+    assert entry["crop_name"] == "Okra" and okra not in {c["id"] for c in client.get("/api/crops").json()}
+
+
 # ---------------------------------------------------------------- feeding
 
 
