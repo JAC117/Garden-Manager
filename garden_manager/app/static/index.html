@@ -156,6 +156,9 @@ input[type=checkbox], input[type=radio] { width: 18px; height: 18px; margin: 0; 
 .jobs .list strong, .entry strong { font-weight: 500; }
 .split { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
 .split > :first-child { min-width: 0; }
+.split.wrap { flex-wrap: wrap; }
+.split .trouble { flex: 1 0 100%; }
+.trouble { color: var(--bad); }
 .notice { display: flex; align-items: flex-start; gap: 10px; padding: 12px 16px; border-radius: 12px; margin-bottom: 16px; background: var(--warn-soft); }
 .notice .icon { color: var(--warn); margin-top: 1px; }
 .notice.bad { background: var(--bad-soft); } .notice.bad .icon { color: var(--bad); }
@@ -299,7 +302,11 @@ dialog form { display: flex; flex-direction: column; min-height: 0; width: 100%;
 .combo { position: relative; }
 .combo .icon-btn { position: absolute; right: 2px; top: 2px; }
 .combo input { padding-right: 40px; }
-.options { list-style: none; margin: 4px 0 0; padding: 4px; max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+/* Lies over the form. If it pushed the form down, closing it would move Save away from under the click. */
+.options {
+  position: absolute; z-index: 1; inset: calc(100% + 4px) 0 auto; list-style: none; margin: 0; padding: 4px; max-height: min(220px, 40dvh); overflow: auto;
+  background: var(--card); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgb(0 0 0 / .2);
+}
 .options li { display: flex; gap: 10px; justify-content: space-between; align-items: center; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
 .options li[aria-selected=true], .options li:hover { background: var(--leaf-soft); }
 .options code { font-family: inherit; font-size: 12.5px; color: var(--ink2); display: block; overflow-wrap: anywhere; }
@@ -440,6 +447,7 @@ async function api(method, path, body) {
   try {
     response = await fetch(`./api/${path}`, {
       method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body),
+      signal: method === 'GET' ? AbortSignal.timeout?.(25000) : undefined,
     });
   } catch {
     throw new Error("Can't reach Garden Manager. Check your connection and try again.");
@@ -453,32 +461,75 @@ async function api(method, path, body) {
 
 const S = {
   status: null, crops: [], crop: new Map(), beds: [], feeds: [], water: null, dash: null,
-  log: { items: [], next: null, bed: '', type: '' },
+  log: { items: [], next: null, bed: '', type: '', turn: 0, busy: false },
   plants: [], planner: { search: '', family: '', now: false },
+  lost: null,  // why the page can't be kept up to date, or null
 };
+
+let waterTurn = 0;
+/** Show the result of a watering command. Answers to earlier questions are out of date from here on. */
+const setWater = data => { waterTurn++; S.water = data; };
 
 const load = {
   async status() { S.status = await api('GET', 'status'); paintStatus(); },
   async crops() {
     S.crops = await api('GET', 'crops');
-    for (const crop of S.crops) { crop.good = new Set(crop.companions); crop.poor = new Set(crop.antagonists); }
-    S.crop = new Map(S.crops.map(c => [c.id, c]));
+    for (const crop of S.crops) {
+      crop.good = new Set(crop.companions);
+      crop.poor = new Set(crop.antagonists);
+      S.crop.set(crop.id, crop);  // deleted crops stay, as plants on screen may still refer to them
+    }
   },
   async beds() { S.beds = await api('GET', 'beds'); },
-  async plants() { S.plants = await api('GET', 'plants'); },
-  async feeds() { S.feeds = await api('GET', 'feeds'); },
-  async water() { S.water = await api('GET', 'watering'); },
+  async plants() {
+    let plants, turn;
+    do {
+      await Plan.saving;
+      turn = Plan.turn;
+      plants = await api('GET', 'plants');
+    } while (turn !== Plan.turn);  // something was moved or planted meanwhile
+    await load.unknown(plants);
+    S.plants = plants.filter(p => S.crop.has(p.crop_id));
+  },
+  async feeds() {
+    const feeds = await api('GET', 'feeds');
+    await load.unknown(feeds);
+    S.feeds = feeds;
+  },
+  /** Other devices add crops and beds too. Fetch them again when a record refers to a new one. */
+  async unknown(records) {
+    if (records.some(r => r.crop_id && !S.crop.has(r.crop_id))) await load.crops();
+    if (records.some(r => r.bed_id && !S.beds.some(b => b.id === r.bed_id))) await load.beds();
+  },
+  async water() {
+    const turn = ++waterTurn, data = await api('GET', 'watering');
+    if (turn === waterTurn || !S.water) S.water = data;
+  },
   async dash() { S.dash = await api('GET', 'dashboard'); },
-  async log(more = false) {
-    const query = new URLSearchParams({ limit: 30 });
-    if (S.log.bed) query.set('bed_id', S.log.bed);
-    if (S.log.type) query.set('type', S.log.type);
-    if (more && S.log.next) query.set('before', S.log.next);
-    const page = await api('GET', `activity?${query}`);
-    S.log.items = more ? [...S.log.items, ...page.items] : page.items;
-    S.log.next = page.next;
+  /** The first page, the next one (more), or what is shown already without getting in the way (quiet). */
+  async log({ more, quiet } = {}) {
+    const { log } = S, shown = log.items.length;
+    if (quiet && (log.busy || shown > 200)) return;
+    const turn = ++log.turn, query = new URLSearchParams({ limit: quiet ? Math.max(30, shown) : 30 });
+    if (log.bed) query.set('bed_id', log.bed);
+    if (log.type) query.set('type', log.type);
+    if (more && log.next) query.set('before', log.next);
+    log.busy = !quiet;
+    try {
+      const page = await api('GET', `activity?${query}`);
+      if (turn !== log.turn) return;  // another filter was chosen meanwhile
+      log.items = more ? [...log.items, ...page.items] : page.items;
+      log.next = page.next;
+    } finally { if (turn === log.turn) log.busy = false; }
   },
 };
+
+/** For things that may have changed on another device since the page was drawn. */
+function found(item) {
+  if (item) return item;
+  navigate();
+  throw new Error('This page was out of date. It has been refreshed now.');
+}
 
 // ---------------------------------------------------------------- dates and units
 
@@ -624,37 +675,46 @@ const comboBox = (name, label, value, hint) => {
 async function wireCombos(root, domains) {
   const boxes = $$('[data-combo]', root).map(box => {
     const [hidden, input] = $$('input', box), list = $('ul', box), clear = $('button', box);
-    const own = { hidden, input, list, clear, entities: null, error: '', shown: [], at: -1 };
+    const own = { hidden, input, list, clear, entities: null, error: '', shown: [], at: -1, typed: false };
     const describe = () => own.entities?.find(e => e.entity_id === hidden.value)?.name ?? hidden.value;
     const close = () => { list.hidden = true; input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant'); own.at = -1; };
-    const choose = entity => { hidden.value = entity?.entity_id ?? ''; input.value = describe(); clear.hidden = !entity; close(); };
+    const settle = () => { own.typed = false; input.value = describe(); };
+    const choose = entity => { hidden.value = entity?.entity_id ?? ''; settle(); clear.hidden = !entity; close(); };
+    const reveal = () => [list, input].forEach(e => e.scrollIntoView({ block: 'nearest' }));
     const show = () => {
-      const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
-      const typed = input.value !== describe();
-      own.shown = (own.entities ?? []).filter(e => !typed || words.every(w => `${e.name} ${e.entity_id}`.toLowerCase().includes(w))).slice(0, 80);
+      const words = own.typed ? input.value.toLowerCase().split(/\s+/).filter(Boolean) : [];
+      const all = (own.entities ?? []).filter(e => words.every(w => `${e.name} ${e.entity_id}`.toLowerCase().includes(w)));
+      own.shown = all.slice(0, 80);
       own.at = Math.min(own.at, own.shown.length - 1);
       list.innerHTML = put(own.shown.length ? own.shown.map((e, i) => html`<li role="option" id="${input.id}-${i}" data-i="${i}" aria-selected="${yes(i === own.at)}">
-          <span>${e.name}<code>${e.entity_id}</code></span><span class="muted small">${e.state}${e.unit && ` ${e.unit}`}</span></li>`)
+          <span>${e.name}<code>${e.entity_id}</code></span><span class="muted small">${e.state}${e.unit && ` ${e.unit}`}</span></li>`).concat(all.length > 80
+          ? html`<li class="muted small">${all.length - 80} more. Type part of a name to find them.</li>` : [])
         : html`<li class="muted">${own.error || (own.entities ? 'No matching entities' : 'Loading from Home Assistant…')}</li>`);
-      list.hidden = false;
+      if (list.hidden) { list.hidden = false; reveal(); }
       input.setAttribute('aria-expanded', 'true');
       if (own.at >= 0) { input.setAttribute('aria-activedescendant', `${input.id}-${own.at}`); $(`[data-i="${own.at}"]`, list).scrollIntoView({ block: 'nearest' }); }
     };
     input.onfocus = () => { input.select(); show(); };
-    input.oninput = () => { own.at = -1; show(); };
-    input.onblur = () => { input.value = describe(); close(); };
+    input.oninput = () => { own.typed = true; own.at = -1; show(); };
+    input.onblur = () => { settle(); close(); };
     input.onkeydown = event => {
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
         own.at = Math.max(0, Math.min(own.shown.length - 1, own.at + (event.key === 'ArrowDown' ? 1 : -1)));
         show();
       } else if (event.key === 'Enter' && !list.hidden) { event.preventDefault(); if (own.shown[own.at]) choose(own.shown[own.at]); }
-      else if (event.key === 'Escape' && !list.hidden) { event.preventDefault(); event.stopPropagation(); input.value = describe(); close(); }
+      else if (event.key === 'Escape' && !list.hidden) { event.preventDefault(); event.stopPropagation(); settle(); close(); }
     };
     list.onpointerdown = event => event.preventDefault();  // keep focus in the text box
     list.onclick = event => { const row = event.target.closest('[data-i]'); if (row) choose(own.shown[row.dataset.i]); };
     clear.onclick = () => { choose(null); input.focus(); };
-    own.refresh = () => { if (document.activeElement === input) show(); else input.value = describe(); };
+    own.refresh = () => {
+      if (!own.typed) settle();
+      if (document.activeElement !== input) return;
+      if (!own.typed) input.select();
+      show();
+      reveal();
+    };
     return own;
   });
   let entities = [], error = '';
@@ -794,14 +854,18 @@ const compass = bed => {
 // ---------------------------------------------------------------- bed editor
 
 const Plan = {
-  bed: null, scale: 2, tool: null, selected: null, method: 'seedling', date: null, search: '',
+  bed: null, scale: 2, tool: null, selected: null, method: 'seedling', search: '',
+  date: null,  // null stands for today, whichever day that is when something gets planted
   hover: null, row: null, drag: null, keys: null, draggedAt: -1000,
+  moves: [], saving: null,  // moves that still have to be saved, oldest first, and the job that does it
+  turn: 0,  // counts changes to the plants, so that an older list isn't put over them
 
   get plants() { return S.plants.filter(p => p.bed_id === this.bed?.id); },
   get step() { return Math.ceil(S.crop.get(this.tool).spacing_cm / GRID) * GRID; },
 
   open(bed) {
-    if (this.bed?.id !== bed.id) Object.assign(this, { tool: null, selected: null, keys: null, date: today() });
+    if (this.bed?.id !== bed.id) Object.assign(this, { tool: null, selected: null, keys: null, date: null });
+    if (!S.crops.some(c => c.id === this.tool)) this.tool = null;  // deleted since it was picked
     this.bed = bed;
   },
   snap(value, size) { return Math.max(GRID, Math.min(Math.floor((size - 1) / GRID) * GRID, Math.round(value / GRID) * GRID)); },
@@ -891,7 +955,7 @@ const Plan = {
         ${plant.variety && html`<p class="muted">${plant.variety}</p>`}
         <dl class="facts">
           <dt>${plant.method === 'seed' ? 'Sown' : 'Planted'}</dt><dd>${fmtDay(plant.planted_on)}</dd>
-          <dt>Age</dt><dd>${days < 0 ? `Goes in ${relDay(plant.planted_on)}` : `${plural(days, 'day')} since ${plant.method === 'seed' ? 'sowing' : 'planting'}`}</dd>
+          <dt>Age</dt><dd>${days < 0 ? `Starts ${relDay(plant.planted_on)}` : `${plural(days, 'day')} since ${plant.method === 'seed' ? 'sowing' : 'planting'}`}</dd>
           <dt>Harvest</dt><dd>${fmtDay(plant.harvest_from)} to ${fmtDay(plant.harvest_to)}<br>
             <span class="muted small">${left > 0 ? `Estimated, starts ${relDay(plant.harvest_from)}` : today() <= plant.harvest_to ? 'Should be ready now' : 'Past its usual window'}</span></dd>
           <dt>Position</dt><dd>${unit.short(plant.x_cm)} across, ${unit.short(plant.y_cm)} down</dd>
@@ -934,7 +998,7 @@ const Plan = {
     const crop = S.crop.get(this.tool);
     return html`<div class="pane stack"><div class="split"><h2>${crop.name}</h2><button class="btn quiet" data-act="tool" data-id="${crop.id}">Done</button></div>
       ${segment('method', [['seedling', 'Seedling'], ['seed', 'Seed']], this.method)}
-      ${field('Date planted', html`<input type="date" id="plant-date" value="${this.date}" required>`)}
+      ${field('Date planted', html`<input type="date" id="plant-date" min="2000-01-01" max="2099-12-31" value="${this.date ?? today()}" required>`)}
       ${crop.sun === 'Full Sun' && this.bed.sun !== 'Full Sun' && html`<p class="small" style="color:var(--warn)">Prefers full sun. This bed gets ${this.bed.sun.toLowerCase()}.</p>`}</div>`;
   },
 
@@ -943,18 +1007,36 @@ const Plan = {
     const planted = await api('POST', 'plants', {
       bed_id: this.bed.id, crop_id: this.tool, method: this.method, planted_on: this.date, positions: spots.map(({ x_cm, y_cm }) => ({ x_cm, y_cm })),
     });
-    S.plants.push(...planted);
+    this.turn++;
+    S.plants = [...S.plants.filter(p => !planted.some(n => n.id === p.id)), ...planted];
     this.draw();
   },
 
-  async move(plant, to) {
+  move(plant, to) {
     if (plant.x_cm === to.x_cm && plant.y_cm === to.y_cm) return this.draw();
     if (this.taken(to, plant.id)) { this.draw(); return toast('Something is already planted there.', { bad: true }); }
-    const before = { x_cm: plant.x_cm, y_cm: plant.y_cm };
-    Object.assign(plant, { x_cm: to.x_cm, y_cm: to.y_cm });
+    plant.saved ??= { x_cm: plant.x_cm, y_cm: plant.y_cm };
+    const spot = { x_cm: to.x_cm, y_cm: to.y_cm }, last = this.moves.at(-1);
+    Object.assign(plant, spot);
+    this.turn++;
     this.draw();
-    try { await api('PATCH', `plants/${plant.id}`, { x_cm: to.x_cm, y_cm: to.y_cm }); }
-    catch (error) { Object.assign(plant, before); this.draw(); throw error; }
+    // The first one is on its way already. Steps of the same plant that still wait are combined.
+    if (last?.plant === plant && this.moves.length > 1) last.spot = spot; else this.moves.push({ plant, spot });
+    this.saving ??= this.saveMoves().finally(() => { this.saving = null; });
+  },
+
+  /** Save moves one at a time and in order. Sent all at once, they could overtake each other on a slow connection. */
+  async saveMoves() {
+    for (; this.moves.length; this.moves.shift()) {
+      const { plant, spot } = this.moves[0];
+      try {
+        await api('PATCH', `plants/${plant.id}`, spot);
+        plant.saved = spot;
+      } catch (error) {
+        toast(error.message, { bad: true });
+        if (!this.moves.slice(1).some(m => m.plant === plant)) { Object.assign(plant, plant.saved); this.draw(); }
+      }
+    }
   },
 
   wire(box) {
@@ -996,7 +1078,8 @@ const Plan = {
       } else if (this.drag) {
         const { plant, to, moved } = this.drag;
         this.drag = null;
-        if (moved) attempt(() => this.move(plant, to));
+        $(`#plant-${plant.id}`)?.style.removeProperty('opacity');  // it isn't drawn anew if it ends up where it was
+        if (moved) this.move(plant, to);
         else { this.selected = plant.id; this.draw(); $(`#plant-${plant.id}`)?.focus({ preventScroll: true }); }
       }
     };
@@ -1011,7 +1094,7 @@ const Plan = {
         const middle = { x_cm: this.snap(this.bed.width_cm / 2, this.bed.width_cm), y_cm: this.snap(this.bed.length_cm / 2, this.bed.length_cm) };
         if (step) { event.preventDefault(); this.hover = this.keys = this.keys ? nudge(this.keys) : middle; this.drawGhosts(); }
         else if ((event.key === 'Enter' || event.key === ' ') && this.keys) { event.preventDefault(); if (!this.taken(this.keys)) attempt(() => this.place([this.keys])); }
-      } else if (plant && step) { event.preventDefault(); attempt(() => this.move(plant, nudge(plant))); }
+      } else if (plant && step) { event.preventDefault(); this.move(plant, nudge(plant)); }
       else if (plant && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); this.selected = plant.id; this.draw(); }
       else if (plant && event.key === 'Delete') actions['remove-plant']({ id: plant.id });
       else if (event.key === 'Escape' && this.selected) { this.selected = null; this.draw(); }
@@ -1049,8 +1132,9 @@ const Plan = {
 
 // ---------------------------------------------------------------- shared pieces
 
+const exact = n => n.toLocaleString('en-AU', { maximumSignificantDigits: 6 });  // a dose may be far below 1
 const doseText = f => f.dose_amount
-  ? `${round(f.dose_amount)} ${f.dose_unit} per ${f.dose_per_unit === 'L' || (f.dose_per ?? 1) !== 1 ? `${round(f.dose_per ?? 1)} ` : ''}${f.dose_per_unit === 'm2' ? 'm²' : f.dose_per_unit}`
+  ? `${exact(f.dose_amount)} ${f.dose_unit} per ${f.dose_per_unit === 'L' || (f.dose_per ?? 1) !== 1 ? `${exact(f.dose_per ?? 1)} ` : ''}${f.dose_per_unit === 'm2' ? 'm²' : f.dose_per_unit}`
   : '';
 const feedTarget = f => [f.crop_name, f.bed_name].filter(Boolean).join(' in ');
 const dueTag = day => {
@@ -1058,14 +1142,27 @@ const dueTag = day => {
   return n < 0 ? html`<span class="tag late">${icon('alert')}${plural(-n, 'day')} overdue</span>`
     : n === 0 ? html`<span class="tag due">Due today</span>` : html`<span class="tag plain">Due ${relDay(day)}</span>`;
 };
+/** Minutes until a run is over. Zero or less while it is being turned off, and null without a run. */
+const minutesLeft = z => z.run && (z.run.minutes ? Math.ceil((new Date(z.run.ends_at) - Date.now()) / 6e4) : 0);
+const saysOff = z => ['off', 'closed'].includes(z.state);
 const zoneState = z => {
   if (!z.entity_id) return html`<span class="tag plain">Not linked</span>`;
-  if (z.on) {
-    const left = z.run && Math.max(0, Math.ceil((new Date(z.run.ends_at) - Date.now()) / 6e4));
-    return html`<span class="tag on">${icon('water')}On${z.run && (left ? `, ${left} min left` : ', turning off')}</span>`;
-  }
-  return z.state === 'unavailable' ? html`<span class="tag bad">${icon('alert')}Unavailable</span>` : html`<span class="tag plain">Off</span>`;
+  if (S.lost) return html`<span class="tag plain">Unknown</span>`;
+  const left = minutesLeft(z), rest = left > 0 && `, ${left} min left`;
+  if (z.state === 'unavailable') return html`<span class="tag bad">${icon('alert')}Unavailable${rest}</span>`;
+  if (!z.on) return html`<span class="tag plain">Off</span>`;
+  const word = z.domain === 'script' ? 'Running' : left != null && left <= 0 ? 'Turning off' : saysOff(z) ? 'Turning on' : 'On';
+  return html`<span class="tag on">${icon('water')}${word}${rest}</span>`;
 };
+/** What someone should know about a zone right now. Empty when all is well. */
+function zoneTrouble(z) {
+  if (!z.run) return '';
+  if (z.run.last_error) return `${z.run.last_error} Garden Manager keeps trying to turn it off. Check the tap if you can.`;
+  if (!(minutesLeft(z) > 0) || S.water.error) return '';
+  if (z.state === 'unavailable') return "The device is offline. It can't be turned off until it's back, so check the tap if you can.";
+  if (saysOff(z) && Date.now() - new Date(z.run.started_at) > 12e4) return "The device still says that it's off, so the water may not be running.";
+  return '';
+}
 const SOURCES = { manual: 'By hand', app: 'Garden Manager', ha: 'Home Assistant' };
 const lowerFirst = text => text[0].toLowerCase() + text.slice(1);
 const lastWatered = z => {
@@ -1075,11 +1172,17 @@ const lastWatered = z => {
   return `Last watered ${lowerFirst(relMoment(w.occurred_at))}${amount && `, ${amount}`} (${SOURCES[w.source].replace('By', 'by')})`;
 };
 const rainText = r => r.paused == null ? `${r.name} isn't reporting`
-  : `${r.paused ? 'Automatic watering paused' : 'No rain skip'}: ${r.name} ${r.threshold ? `is ${r.state} ${r.unit}, limit ${round(r.threshold)} ${r.unit}` : `is ${r.state}`}`;
-const waterButtons = z => z.entity_id && (z.on
-  ? html`<button class="btn water" data-act="water-stop" data-id="${z.bed_id}">${icon('power')}Turn off</button>`
-  : html`<button class="btn water" data-act="water-now" data-id="${z.bed_id}"${attr(z.state === 'unavailable', 'disabled')}>${icon('water')}Water now</button>`);
-const haNotice = () => S.water?.error && html`<div class="notice bad" role="alert">${icon('alert')}<p>${S.water.error} Watering controls are off until it answers.</p></div>`;
+  : `${r.paused ? 'Automatic watering paused' : 'No rain skip'}: ${r.name} ${r.threshold ? `is ${r.state} ${r.unit}, limit ${round(r.threshold, 2)} ${r.unit}` : `is ${r.state}`}`;
+const waterButtons = z => {
+  if (!z.entity_id) return '';
+  if (!z.on) return html`<button class="btn water" data-act="water-now" data-id="${z.bed_id}"${attr(z.state === 'unavailable', 'disabled')}>${icon('water')}Water now</button>`;
+  if (z.domain === 'script') return html`<span class="small muted">The script turns its water off by itself.</span>`;
+  return html`<button class="btn water" data-act="water-stop" data-id="${z.bed_id}">${icon('power')}Turn off</button>`;
+};
+const haNotice = () => {
+  const problem = S.lost ? `${S.lost} What you see here may be out of date.` : S.water?.error && `${S.water.error} Watering can't be controlled from here until it answers.`;
+  return problem && html`<div class="notice bad" role="alert">${icon('alert')}<p>${problem}</p></div>`;
+};
 
 // ---------------------------------------------------------------- dashboard
 
@@ -1117,20 +1220,22 @@ function jobCards() {
   const sow = now.filter(c => c.sow), out = now.filter(c => c.transplant);
   const card = (name, title, body, foot) => html`<section class="card"><div class="card-head">${icon(name)}<h2>${title}</h2></div><div class="card-body">${body}</div>${foot && html`<div class="card-foot">${foot}</div>`}</section>`;
   const go = (href, text) => html`<a class="btn quiet" href="${href}">${text}</a>`;
+  const more = (list, shown) => list.length > shown && html`<li class="small muted">and ${list.length - shown} more</li>`;
   return html`
     ${card('flask', due.length ? `${plural(due.length, 'feed')} due` : 'No feeds due', due.length
       ? html`<ul class="list">${due.slice(0, 4).map(f => html`<li class="split"><div><strong>${f.product}</strong><br><span class="small muted">${feedTarget(f)}</span><br>${dueTag(f.next_due)}</div>
-          <button class="btn" data-act="apply-feed" data-id="${f.id}" aria-label="Mark ${f.product} applied">Mark applied</button></li>`)}</ul>`
+          <button class="btn" data-act="apply-feed" data-id="${f.id}" aria-label="Mark ${f.product} applied">Mark applied</button></li>`)}${more(due, 4)}</ul>`
       : next.length ? html`<ul class="list">${next.map(f => html`<li><strong>${f.product}</strong><br><span class="small muted">${feedTarget(f)}, due ${relDay(f.next_due)}</span></li>`)}</ul>`
       : html`<p class="muted">Set up a schedule and it will show here when it's time.</p>`, go('#/feeding', S.dash.feeds_due.length || next.length ? 'All schedules' : 'Add a schedule'))}
-    ${card('water', on.length ? `${plural(on.length, 'zone')} watering` : 'No zones watering', html`
+    ${card('water', S.lost || S.water.error ? 'Watering status unknown' : on.length ? `${plural(on.length, 'zone')} watering` : 'No zones watering', html`
       ${rain?.paused && html`<p class="small" style="color:var(--water);margin:2px 0 6px">${rainText(rain)}</p>`}
-      ${zones.length ? html`<ul class="list">${[...on, ...zones.filter(z => !z.on)].slice(0, 4).map(z => html`<li class="split"><div><strong>${z.entity_name}</strong><br>
-          <span class="small muted">${z.last_watered ? `Last watered ${lowerFirst(relMoment(z.last_watered.occurred_at))}` : 'No watering logged yet'}</span></div>${zoneState(z)}</li>`)}</ul>`
+      ${zones.length ? html`<ul class="list">${[...on, ...zones.filter(z => !z.on)].slice(0, 4).map(z => html`<li class="split wrap"><div><strong>${z.entity_name}</strong>${!zoneTrouble(z) && html`<br>
+          <span class="small muted">${z.last_watered ? `Last watered ${lowerFirst(relMoment(z.last_watered.occurred_at))}` : 'No watering logged yet'}</span>`}</div>
+          ${zoneState(z)}${zoneTrouble(z) && html`<span class="small trouble">${zoneTrouble(z)}</span>`}</li>`)}${more(zones, 4)}</ul>`
         : html`<p class="muted">Link a bed to a switch, valve or script to see it live.</p>`}`, go('#/watering', zones.length ? 'All zones' : 'Link a zone'))}
     ${card('basket', harvest.length ? 'Ready to harvest soon' : 'Nothing to harvest yet', harvest.length
       ? html`<ul class="list">${harvest.slice(0, 5).map(h => html`<li class="split"><div><strong>${h.crop_name}${h.count > 1 && ` × ${h.count}`}</strong><br><span class="small muted">${h.bed_name}</span></div>
-          <span class="tag ${h.past ? 'due' : h.days <= 0 ? 'ok' : 'plain'}">${h.past ? 'Past its window' : h.days <= 0 ? 'Ready' : `In ${plural(h.days, 'day')}`}</span></li>`)}</ul>`
+          <span class="tag ${h.past ? 'due' : h.days <= 0 ? 'ok' : 'plain'}">${h.past ? 'Past its window' : h.days <= 0 ? 'Ready' : `In ${plural(h.days, 'day')}`}</span></li>`)}${more(harvest, 5)}</ul>`
       : html`<p class="muted">Crops appear here two weeks before their estimated harvest.</p>`, go('#/beds', 'Open beds'))}
     ${card('sprout', `Plant in ${MONTHS[month() - 1]}`, html`
       ${sow.length > 0 && html`<h3>Sow seed</h3><p class="muted" style="margin-bottom:8px">${names(sow)}</p>`}
@@ -1140,7 +1245,12 @@ function jobCards() {
 
 const dashboard = {
   title: 'Dashboard', live: true,
-  load: () => Promise.all([load.dash(), load.water(), load.log(), load.beds()]),
+  /** The bed that the log is filtered by may be gone. */
+  stale: () => Boolean(S.log.bed) && !S.beds.some(b => b.id === Number(S.log.bed)),
+  async load() {
+    await Promise.all([load.dash(), load.water(), load.log(), load.beds()]);
+    if (this.stale()) { S.log.bed = ''; await load.log(); }
+  },
   view() {
     const { season } = S.status;
     return html`<div class="head"><div><h1>${fmtDay(today(), { weekday: 'long', month: 'long' })}</h1>
@@ -1154,13 +1264,13 @@ const dashboard = {
         <button class="btn" data-act="sync">${icon('sync')}Sync</button></div>
         <div id="log">${logList()}</div></section>`;
   },
-  refresh() { paint($('#jobs'), jobCards()); paint($('#ha-notice'), haNotice()); },
+  refresh() { paint($('#jobs'), jobCards()); paint($('#ha-notice'), haNotice()); paint($('#log'), logList()); },
 };
 
 // ---------------------------------------------------------------- beds
 
 const beds = {
-  title: 'Beds', load: () => Promise.all([load.beds(), load.plants()]),
+  title: 'Beds', load: () => Promise.all([load.beds(), load.plants(), load.crops()]),
   view() {
     const add = html`<button class="btn main" data-act="edit-bed">${icon('plus')}Add bed</button>`;
     if (!S.beds.length) {
@@ -1179,12 +1289,18 @@ const beds = {
 
 const bedWater = () => {
   const z = S.water.zones.find(z => z.bed_id === Plan.bed.id);
-  return z && html`${zoneState(z)}<span class="small muted" style="flex:1 1 200px">${lastWatered(z)}</span>${waterButtons(z)}
+  return z && html`${zoneState(z)}${zoneTrouble(z) ? html`<span class="small trouble" style="flex:1 1 200px">${zoneTrouble(z)}</span>`
+      : html`<span class="small muted" style="flex:1 1 200px">${lastWatered(z)}</span>`}${waterButtons(z)}
     <button class="btn" data-act="log-water" data-id="${z.bed_id}">Log watering</button>${!z.entity_id && html`<button class="btn" data-act="link" data-id="${z.bed_id}">${icon('link')}Link a valve</button>`}`;
 };
 
 const bedPage = {
-  title: 'Beds', live: true, load: () => Promise.all([load.beds(), load.plants(), load.water()]),
+  title: 'Beds', live: true, load: () => Promise.all([load.beds(), load.plants(), load.water(), load.crops()]),
+  /** Someone may have deleted this bed, or changed it, on another device. */
+  stale() {
+    const bed = S.beds.find(b => b.id === Plan.bed?.id), facts = b => JSON.stringify([b.name, b.width_cm, b.length_cm, b.orientation, b.sun, b.notes]);
+    return Boolean($('#plan')) && (!bed || facts(bed) !== facts(Plan.bed));
+  },
   view({ id }) {
     const bed = S.beds.find(b => b.id === Number(id));
     if (!bed) return html`<div class="card empty"><h2>That bed no longer exists</h2><p>It may have been deleted on another device.</p><a class="btn" href="#/beds">Back to beds</a></div>`;
@@ -1216,10 +1332,10 @@ const bedPage = {
 // ---------------------------------------------------------------- watering
 
 const zoneRows = () => S.water.zones.map(z => html`<li>
-  <div><h2>${z.bed_name}</h2><p class="small muted">${z.entity_name ? html`${z.entity_name}<br>${z.entity_id}` : 'No switch, valve or script linked'}</p></div>
+  <div><h2>${z.bed_name}</h2><p class="small muted">${z.entity_id ? html`${z.entity_name !== z.entity_id && html`${z.entity_name}<br>`}${z.entity_id}` : 'No switch, valve or script linked'}</p></div>
   <div>${zoneState(z)}<p class="small" style="margin-top:5px">${lastWatered(z)}</p>
     ${z.rain && (z.rain.own || z.rain.paused) && html`<p class="small" style="${z.rain.paused && 'color:var(--water)'}">${rainText(z.rain)}</p>`}
-    ${z.run?.last_error && html`<p class="small" style="color:var(--bad)">${z.run.last_error} Still trying to turn it off.</p>`}</div>
+    ${zoneTrouble(z) && html`<p class="small trouble">${zoneTrouble(z)}</p>`}</div>
   <div class="actions">${waterButtons(z)}<button class="btn" data-act="log-water" data-id="${z.bed_id}">Log watering</button>
     <button class="icon-btn" data-act="link" data-id="${z.bed_id}" aria-label="Link settings for ${z.bed_name}">${icon('link')}</button></div></li>`);
 
@@ -1243,7 +1359,7 @@ const watering = {
 // ---------------------------------------------------------------- feeding
 
 const feeding = {
-  title: 'Feeding', load: () => Promise.all([load.feeds(), load.beds()]),
+  title: 'Feeding', load: () => Promise.all([load.feeds(), load.beds(), load.crops()]),
   view() {
     const groups = [['Due', f => f.next_due <= today()], ['Next 14 days', f => f.next_due > today() && daysBetween(today(), f.next_due) <= 14], ['Later', f => daysBetween(today(), f.next_due) > 14]];
     const row = f => html`<li><div><h2>${f.product}</h2><p class="small muted">${feedTarget(f)}</p></div>
@@ -1303,7 +1419,11 @@ function gantt() {
 }
 
 const planner = {
-  title: 'Planner', load: load.crops,
+  title: 'Planner',
+  async load() {
+    await load.crops();
+    if (!S.crops.some(c => c.family === S.planner.family)) S.planner.family = '';  // its last crop was deleted
+  },
   view({ query }) {
     if (query.get('now')) {
       S.planner.now = true;
@@ -1326,6 +1446,7 @@ function bedDialog(bed) {
   const presets = [[100, 120], [200, 120], [240, 120], [60, 60]], chosen = bed ?? { width_cm: 100, length_cm: 120, orientation: 'N', sun: 'Full Sun' };
   const units = imperial() ? [['in', 'inches'], ['ft', 'feet']] : [['cm', 'centimetres'], ['m', 'metres']];
   const inUnit = (cm, name) => Number((cm / LENGTHS[name]).toFixed(name === 'm' ? 2 : 1));
+  let size = [chosen.width_cm, chosen.length_cm];  // the boxes only show it rounded
   return openDialog({
     title: bed ? 'Edit bed' : 'Add a bed', submit: bed ? 'Save bed' : 'Add bed',
     body: html`${field('Name', html`<input name="name" required maxlength="60" value="${bed?.name}" placeholder="Kitchen bed" autofocus>`)}
@@ -1339,27 +1460,26 @@ function bedDialog(bed) {
       ${field('Notes', html`<textarea name="notes" maxlength="2000" placeholder="Soil mix, irrigation layout, last compost">${bed?.notes}</textarea>`)}`,
     extra: bed && html`<button class="btn quiet danger start" type="button" data-delete>Delete bed</button>`,
     setup(dialog, form) {
-      let cm = [chosen.width_cm, chosen.length_cm];
-      const { across, down, unit: units } = form.elements;
-      const fill = () => { [across.value, down.value] = cm.map(v => inUnit(v, units.value)); };
+      const { across, down, unit: units } = form.elements, boxes = [across, down];
+      const fill = () => boxes.forEach((box, i) => { box.value = inUnit(size[i], units.value); });
       fill();
-      across.oninput = down.oninput = () => { cm = [across, down].map(i => Number(i.value) * LENGTHS[units.value]); };
+      boxes.forEach((box, i) => { box.oninput = () => { size[i] = Number(box.value) * LENGTHS[units.value]; }; });
       units.onchange = fill;
-      $$('[data-size]', dialog).forEach(b => b.onclick = () => { cm = b.dataset.size.split(',').map(Number); fill(); });
+      $$('[data-size]', dialog).forEach(b => b.onclick = () => { size = b.dataset.size.split(',').map(Number); fill(); });
       const remove = $('[data-delete]', dialog);
       if (remove) remove.onclick = () => { dialog.close(); actions['delete-bed']({ id: bed.id }); };
     },
     async onSubmit(v) {
-      const size = name => Math.round(Number(v[name]) * LENGTHS[v.unit]);
+      const [width, length] = size.map(Math.round);
       const saved = await api(bed ? 'PATCH' : 'POST', bed ? `beds/${bed.id}` : 'beds',
-        { name: v.name, width_cm: size('across'), length_cm: size('down'), orientation: v.orientation, sun: v.sun, notes: v.notes });
+        { name: v.name, width_cm: width, length_cm: length, orientation: v.orientation, sun: v.sun, notes: v.notes });
       if (bed) await show(); else location.hash = `#/beds/${saved.id}`;
     },
   });
 }
 
 function linkDialog(id) {
-  const bed = S.beds.find(b => b.id === Number(id));
+  const bed = found(S.beds.find(b => b.id === Number(id)));
   return openDialog({
     title: `Watering for ${bed.name}`,
     body: html`${comboBox('water_entity', 'Switch, valve or script', bed.water_entity ?? '', 'The Home Assistant entity that waters this bed.')}
@@ -1382,11 +1502,18 @@ const rainDialog = () => openDialog({
     ${comboBox('rain_entity', 'Rain sensor', S.water.rain_settings.rain_entity ?? '', 'A binary sensor counts as rain when it is on.')}
     ${field('Rain limit, mm', html`<input name="rain_threshold" type="number" min="0.1" step="0.1" required value="${S.water.rain_settings.rain_threshold}">`, 'For sensors that report an amount of rain.')}`,
   setup: dialog => { wireCombos(dialog, { rain_entity: ['binary_sensor', 'sensor'] }); },
-  async onSubmit(v) { S.water = await api('PUT', 'watering/rain', { rain_entity: v.rain_entity || null, rain_threshold: num(v.rain_threshold) }); await show(); },
+  async onSubmit(v) { setWater(await api('PUT', 'watering/rain', { rain_entity: v.rain_entity || null, rain_threshold: num(v.rain_threshold) })); await show(); },
 });
 
+/** Send a watering command and show the outcome. One that failed can still have had an effect, so look again. */
+async function waterCommand(path, body) {
+  try { setWater(await api('POST', path, body)); }
+  catch (error) { await load.water().catch(() => {}); throw error; }
+  finally { page.refresh?.(); }
+}
+
 function waterNowDialog(id) {
-  const z = S.water.zones.find(z => z.bed_id === Number(id)), script = z.domain === 'script';
+  const z = found(S.water.zones.find(z => z.bed_id === Number(id))), script = z.domain === 'script';
   const others = S.water.zones.filter(o => o.entity_id === z.entity_id && o.bed_id !== z.bed_id).map(o => o.bed_name);
   return openDialog({
     title: `Water ${z.bed_name} now?`, submit: script ? 'Run script' : 'Start watering',
@@ -1395,8 +1522,7 @@ function waterNowDialog(id) {
         ${others.length > 0 && ` It also waters ${others.join(', ')}.`}</p>
       ${!script && field('Minutes', html`<input name="minutes" type="number" min="1" max="${S.status.max_water_minutes}" required value="${z.minutes}" autofocus>`)}`,
     async onSubmit(v) {
-      S.water = await api('POST', `beds/${z.bed_id}/water/start`, script ? {} : { minutes: num(v.minutes) });
-      page.refresh?.();
+      await waterCommand(`beds/${z.bed_id}/water/start`, script ? {} : { minutes: num(v.minutes) });
       toast(script ? `${z.entity_name} started.` : `Watering ${z.bed_name} for ${plural(num(v.minutes), 'minute')}.`);
     },
   });
@@ -1428,7 +1554,7 @@ const noteDialog = () => openDialog({
 const PRODUCTS = [['Liquid seaweed', 'liquid', 14, 10, 'mL', 9, 'L'], ['Fish emulsion', 'liquid', 14, null, 'mL', 9, 'L'], ['Slow-release granules', 'granular', 42, null, 'g', 1, 'm2']];
 
 function feedDialog(id) {
-  const feed = S.feeds.find(f => f.id === Number(id)), f = feed ?? { feed_type: 'liquid', dose_unit: 'mL', dose_per_unit: 'L', dose_per: 9, interval_days: 14, next_due: today(), bed_id: S.beds[0]?.id };
+  const feed = id && found(S.feeds.find(f => f.id === Number(id))), f = feed || { feed_type: 'liquid', dose_unit: 'mL', dose_per_unit: 'L', dose_per: 9, interval_days: 14, next_due: today(), bed_id: S.beds[0]?.id };
   return openDialog({
     title: feed ? 'Edit schedule' : 'Add a feeding schedule', submit: feed ? 'Save schedule' : 'Add schedule',
     body: html`${!feed && html`<div class="chips">${PRODUCTS.map((p, i) => html`<button type="button" class="chip" data-product="${i}">${p[0]}, every ${p[2]} days</button>`)}</div>`}
@@ -1441,7 +1567,7 @@ function feedDialog(id) {
       <div class="row">${field('Bed', html`<select name="bed_id">${bedOptions(f.bed_id, 'Any bed')}</select>`)}
         ${field('Crop', html`<select name="crop_id">${options([['', 'Everything in the bed'], ...S.crops.map(c => [c.id, c.name])], f.crop_id)}</select>`)}</div>
       <div class="row">${field('Repeat every, days', html`<input name="interval_days" type="number" min="1" max="730" required value="${f.interval_days}">`)}
-        ${field('Next due', html`<input name="next_due" type="date" required value="${f.next_due}">`)}</div>
+        ${field('Next due', html`<input name="next_due" type="date" min="2000-01-01" max="2099-12-31" required value="${f.next_due}">`)}</div>
       ${field('Notes', html`<textarea name="notes" maxlength="2000">${f.notes}</textarea>`)}`,
     extra: feed && html`<button class="btn quiet danger start" type="button" data-delete>Delete schedule</button>`,
     setup(dialog, form) {
@@ -1536,7 +1662,7 @@ const removeDialog = plant => openDialog({
 const plantDialog = plant => openDialog({
   title: `Edit ${plant.crop_name}`,
   body: html`${field('Variety', html`<input name="variety" maxlength="80" value="${plant.variety}" placeholder="Grosse Lisse" autofocus>`)}
-    <div class="row">${field('Date planted', html`<input name="planted_on" type="date" required value="${plant.planted_on}">`)}
+    <div class="row">${field('Date planted', html`<input name="planted_on" type="date" min="2000-01-01" max="2099-12-31" required value="${plant.planted_on}">`)}
       <fieldset class="fieldset"><legend>Started as</legend>${segment('method', [['seedling', 'Seedling'], ['seed', 'Seed']], plant.method)}</fieldset></div>
     ${field('Notes', html`<textarea name="notes" maxlength="2000">${plant.notes}</textarea>`)}`,
   async onSubmit(v) { await api('PATCH', `plants/${plant.id}`, v); await afterPlant(); },
@@ -1598,11 +1724,11 @@ function cropEditDialog(crop) {
 
 const actions = {
   theme() { theme.next(); },
-  'log-water': ({ id }) => waterLogDialog(id),
+  'log-water': ({ id }) => waterLogDialog(id && found(S.beds.find(b => b.id === Number(id))).id),
   'log-note': noteDialog,
-  async 'log-more'() { await load.log(true); paint($('#log'), logList()); },
+  async 'log-more'() { await load.log({ more: true }); paint($('#log'), logList()); },
   async 'delete-log'({ id }) {
-    const entry = S.log.items.find(e => e.id === Number(id));
+    const entry = found(S.log.items.find(e => e.id === Number(id)));
     return confirmDialog(`Delete “${entry.title}”?`, 'This only removes the log entry.', 'Delete entry', async () => { await api('DELETE', `activity/${id}`); await show(); });
   },
   async sync() {
@@ -1621,21 +1747,25 @@ const actions = {
   calc: ({ id }) => calcDialog(id),
   async 'notify-test'() { const { sent_to: to } = await api('POST', 'notifications/test'); toast(`Test sent to ${to}.`); },
   async 'notify-due'() { const { sent_to: to } = await api('POST', 'notifications/due'); toast(to ? `Reminder sent to ${to}.` : "Nothing is due, so nothing was sent."); },
-  'edit-bed': ({ id }) => bedDialog(S.beds.find(b => b.id === Number(id))),
+  'edit-bed': ({ id }) => bedDialog(id ? found(S.beds.find(b => b.id === Number(id))) : undefined),
   'delete-bed'({ id }) {
-    const bed = S.beds.find(b => b.id === Number(id)), count = S.plants.filter(p => p.bed_id === bed.id).length;
+    const bed = found(S.beds.find(b => b.id === Number(id))), count = S.plants.filter(p => p.bed_id === bed.id).length;
     return confirmDialog(`Delete ${bed.name}?`, `This deletes the bed${count ? `, its ${plural(count, 'plant')}` : ''} and its feeding schedules. Activity log entries are kept.`, 'Delete bed',
       async () => { await api('DELETE', `beds/${bed.id}`); location.hash = '#/beds'; });
   },
   link: ({ id }) => linkDialog(id),
   rain: rainDialog,
   'water-now': ({ id }) => waterNowDialog(id),
-  async 'water-stop'({ id }) { S.water = await api('POST', `beds/${id}/water/stop`); page.refresh?.(); toast('Water turned off.'); },
+  async 'water-stop'({ id }) {
+    await waterCommand(`beds/${id}/water/stop`);
+    const on = S.water.zones.some(z => z.bed_id === Number(id) && z.on);
+    toast(on ? 'Turning off. Waiting for the device to confirm.' : 'Water turned off.');
+  },
   tool({ id }) { if (performance.now() - Plan.draggedAt > 80) Plan.setTool(id); },
   deselect() { Plan.selected = null; Plan.draw(); },
-  harvest: ({ id }) => harvestDialog(findPlant(id)),
-  'edit-plant': ({ id }) => plantDialog(findPlant(id)),
-  'remove-plant': ({ id }) => removeDialog(findPlant(id)),
+  harvest: ({ id }) => harvestDialog(found(findPlant(id))),
+  'edit-plant': ({ id }) => plantDialog(found(findPlant(id))),
+  'remove-plant': ({ id }) => removeDialog(found(findPlant(id))),
   'delete-plant': ({ id }) => confirmDialog('Delete this plant?', 'Use this only for a mistake. It is also taken out of the activity log.', 'Delete plant',
     async () => { await api('DELETE', `plants/${id}`); await afterPlant(); }),
   crop: ({ id }) => cropDialog(S.crop.get(id)),
@@ -1657,7 +1787,8 @@ const inputs = {
 document.addEventListener('click', async event => {
   const button = event.target.closest('[data-act]');
   if (!button || button.disabled) return;
-  const result = actions[button.dataset.act](button.dataset, button);
+  let result;
+  try { result = actions[button.dataset.act](button.dataset, button); } catch (error) { return toast(error.message, { bad: true }); }
   if (!(result instanceof Promise)) return;
   const isDialog = $('dialog[open]');
   if (!isDialog) button.disabled = true;
@@ -1667,7 +1798,7 @@ document.addEventListener('change', event => {
   const { change } = event.target.dataset;
   if (change) attempt(async () => changes[change](event.target.value));
   if (event.target.name === 'method' && event.target.closest('#plant-as')) Plan.method = event.target.value;
-  if (event.target.id === 'plant-date' && event.target.value) Plan.date = event.target.value;
+  if (event.target.id === 'plant-date') Plan.date = event.target.value === today() ? null : event.target.value || null;
 });
 document.addEventListener('input', event => inputs[event.target.dataset.input]?.(event.target.value));
 
@@ -1726,7 +1857,7 @@ const theme = {
 // ---------------------------------------------------------------- routing and polling
 
 const PAGES = [['', dashboard, 'dashboard'], ['beds', beds, 'grid'], ['watering', watering, 'waterLine'], ['feeding', feeding, 'flask'], ['planner', planner, 'calendar']];
-let page = null, visit = 0;
+let page = null, visit = 0, drawnOn = '';
 
 function route() {
   const [path, query] = location.hash.replace(/^#\/?/, '').split('?'), [name, id] = path.split('/');
@@ -1735,10 +1866,10 @@ function route() {
 }
 
 function paintStatus() {
-  const { mode, connected, error } = S.status, box = $('#link-state');
-  box.classList.toggle('off', !connected);
-  box.title = error ?? (mode === 'demo' ? 'Running without Home Assistant. Devices are simulated.' : '');
-  paint(box, html`${icon(connected ? 'home' : 'alert')}<span>${mode === 'demo' ? 'Demo mode' : connected ? 'Connected' : 'Home Assistant offline'}</span>`);
+  const { mode, connected, error } = S.status, box = $('#link-state'), well = connected && !S.lost;
+  box.classList.toggle('off', !well);
+  box.title = S.lost ?? error ?? (mode === 'demo' ? 'Running without Home Assistant. Devices are simulated.' : '');
+  paint(box, html`${icon(well ? 'home' : 'alert')}<span>${S.lost ? 'Not connected' : mode === 'demo' ? 'Demo mode' : connected ? 'Connected' : 'Home Assistant offline'}</span>`);
 }
 
 /** Load and draw the current page. Also used to refresh it after a change. */
@@ -1747,6 +1878,9 @@ async function show() {
   const moved = page !== at.page;
   await at.page.load();
   if (own !== visit) return;  // the person has already gone elsewhere
+  reached();
+  if (drawnOn !== today()) Plan.date = null;
+  drawnOn = today();
   page = at.page;
   document.title = `${page.title} | Garden Manager`;
   $('#view').painted = null;
@@ -1761,16 +1895,29 @@ function fatal(error) {
 }
 const navigate = () => show().catch(fatal);
 
+let polling = false, misses = 0;
+/** An answer came in, so the page is in touch with Garden Manager. */
+function reached() {
+  misses = 0;
+  if (S.lost) { S.lost = null; paintStatus(); }
+}
+
 async function poll() {
-  if (document.hidden) return;
+  if (document.hidden || polling) return;
+  polling = true;
   try {
-    const day = today();
     await load.status();
-    if (day !== today() && !$('dialog[open]')) return await show();
-    if (!page?.live) return;
-    await Promise.all([load.water(), page === dashboard && load.dash()]);
-    page.refresh();
-  } catch { /* the next poll tries again, and any action the person takes reports its own error */ }
+    const home = page === dashboard;
+    if (page?.live) await Promise.all([load.water(), load.beds(), home && load.dash(), home && load.log({ quiet: true })]);
+  } catch (error) {  // any action the person takes reports its own error
+    if (++misses === 1) setTimeout(poll, 2000);
+    else if (S.lost !== error.message) { S.lost = error.message; paintStatus(); page?.refresh?.(); }
+    return;
+  } finally { polling = false; }
+  reached();
+  const idle = !$('dialog[open]') && !Plan.row && !Plan.drag;
+  if (idle && (drawnOn !== today() || page?.stale?.())) await show().catch(() => {});  // tried again at the next poll
+  else if (page?.live) page.refresh();
 }
 
 (async () => {
