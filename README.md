@@ -1,5 +1,8 @@
 # Garden Manager
 
+> [!IMPORTANT]
+> **Moved:** This add-on has moved to [JAC117/ha-addons](https://github.com/JAC117/ha-addons) (`garden_manager/`). Add `https://github.com/JAC117/ha-addons` to Home Assistant to get updates.
+
 A vegetable garden planner that runs inside Home Assistant. Draw your beds to scale, water them, and know what to plant, feed and pick. Everything stays on your own machine.
 
 The planting calendar is for Perth, Western Australia. You can edit its 40 crops and add your own.
