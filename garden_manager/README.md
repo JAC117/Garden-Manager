@@ -20,7 +20,7 @@ You need Home Assistant OS, because only it can run apps.
 4. Open **Garden Manager** under **Local apps** and select **Install**. The first build takes a few minutes.
 5. Select **Start**, then turn on **Show in sidebar**.
 
-After changing any file, raise `version` in `config.yaml`, check for updates again and update the app.
+To update, copy the new folder over the old one, check for updates again and select **Update**. Your garden is kept. [CHANGELOG.md](CHANGELOG.md) lists what changed. If you edit the files yourself, raise `version` in `config.yaml` so that Home Assistant sees an update.
 
 ## Options
 
@@ -36,11 +36,12 @@ Reminders are sent when you press **Send what's due now** on the Feeding page. T
 
 ## How watering works
 
-- **Water now** always has a time limit, up to 180 minutes. The end time is saved before the valve opens, so a crash or restart can't leave it open: Garden Manager closes overdue valves as soon as it starts again.
-- If Home Assistant doesn't answer when it is time to turn off, it tries again every 5 seconds.
-- Stopping, updating or backing up the app closes any valve it opened.
-- Scripts decide for themselves how long to run.
-- Garden Manager can't act while the whole machine is off. For real protection against flooding, also set a maximum run time on the valve or controller.
+- **Water now** on a switch or valve always has a time limit, up to 180 minutes. The end time is saved before the water is turned on, so Garden Manager still turns it off after a crash or restart.
+- A run only counts as finished once the device reports that it's off. Until then Garden Manager keeps trying: every 5 seconds for the first minute, then once a minute. If the device is offline or doesn't confirm, the Watering page says so. A device that never reports its state is told to turn off for two minutes, and the log notes that it didn't confirm.
+- Stopping, updating or backing up the app turns off any water it turned on. If a device can't be reached at that moment, Garden Manager tries again when it next starts.
+- A script runs for as long as it was written to, and turns its own water off. There is no **Turn off** button for scripts, because stopping one halfway could leave its tap open.
+- **Nothing can turn off a device that is offline, or while the whole machine is off.** For real protection against flooding, also set a maximum run time on the valve or controller itself.
+- Link the device's own entity where you can. A template or group that still says "off" while the device behind it is offline hides the problem from Garden Manager.
 - The rain sensor is for information. It doesn't stop your own automations.
 - Irrigation that Home Assistant runs by itself is copied into the activity log every 5 minutes. The first sync goes back 7 days.
 
