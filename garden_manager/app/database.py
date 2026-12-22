@@ -606,11 +606,13 @@ class Database:
     def finish_plant(self, plant_id: int, *, today: str, occurred_at: str, harvest: bool,
                      archive: bool, group: bool, reason: str = "", weight_g: float | None = None,
                      quantity: int | None = None, notes: str = "") -> dict[str, Any]:
-        """Log a harvest, remove plants from the bed, or both."""
+        """Log a harvest, remove plants from the bed, or both. today is the day that it happened."""
         with self.connect() as conn:
             plant = self._plant(conn, plant_id)
             if plant["archived_on"]:
                 raise Conflict("That plant has already been removed from the bed.")
+            if harvest and plant["planted_on"] > today:
+                raise Conflict("That's before it was planted.")
             ids = self._same_planting(conn, plant, group)
             count = f"{len(ids)} × " if len(ids) > 1 else ""
             common = dict(source="manual", occurred_at=occurred_at, bed_id=plant["bed_id"],
@@ -743,6 +745,18 @@ class Database:
                 f"{self._ACTIVITY_SELECT} WHERE {' AND '.join(where)} "
                 "ORDER BY a.occurred_at DESC, a.id DESC LIMIT ?",
                 [*params, limit],
+            )
+            return [dict(r) for r in rows]
+
+    def list_harvests(self) -> list[dict[str, Any]]:
+        """Every logged harvest, oldest first, with just what is needed to add them up."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT a.occurred_at, a.crop_id, c.family, a.bed_id, a.weight_g, a.quantity, "
+                "COALESCE(c.name, SUBSTR(a.title, LENGTH('Harvested ') + 1)) AS crop_name, "
+                "COALESCE(b.name, a.bed_name) AS bed_label "
+                "FROM activity_logs a LEFT JOIN beds b ON b.id = a.bed_id LEFT JOIN crops c ON c.id = a.crop_id "
+                "WHERE a.type = 'harvest' AND a.hidden = 0 ORDER BY a.occurred_at, a.id"
             )
             return [dict(r) for r in rows]
 

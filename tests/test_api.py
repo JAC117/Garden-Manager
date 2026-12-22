@@ -139,6 +139,35 @@ def test_harvest_and_removal(client, bed):
     assert types == ["removal", "harvest", "harvest", "planting"]
 
 
+def test_harvests_are_listed_for_the_totals(client, bed):
+    first, second = plant(client, bed, spots=((30, 30), (30, 90)), planted_on=(TODAY - timedelta(days=90)).isoformat()).json()
+    path = f"/api/plants/{first['id']}/harvest"
+    earlier = (TODAY - timedelta(days=9)).isoformat()
+    client.post(path, json={"weight_g": 400, "quantity": 3})
+    client.post(path, json={"weight_g": 250.5, "occurred_at": f"{earlier}T18:30"})
+    client.post("/api/activity", json={"type": "note", "notes": "not a harvest"})
+    rows = client.get("/api/harvests").json()
+    assert [(r["weight_g"], r["quantity"]) for r in rows] == [(250.5, None), (400, 3)], "oldest first"
+    assert {(r["crop_name"], r["family"], r["bed_label"]) for r in rows} == {("Tomato", "Solanaceae", "North bed")}
+    garden = client.app.state.garden
+    assert garden.day_of(rows[0]["occurred_at"]).isoformat() == earlier
+
+    # A harvest that finishes the plant takes it out of the bed on that day.
+    done = client.post(f"/api/plants/{second['id']}/harvest", json={"occurred_at": f"{earlier}T18:30", "remove": True}).json()
+    assert done["plant"]["archived_on"] == earlier
+
+    too_early = client.post(path, json={"occurred_at": (TODAY - timedelta(days=91)).isoformat() + "T12:00"})
+    assert too_early.status_code == 409 and "before it was planted" in too_early.json()["detail"]
+    assert client.post(path, json={"occurred_at": "2099-01-01T00:00"}).status_code == 409
+
+    # Totals outlive the bed, and an entry that is deleted from the log no longer counts.
+    client.delete(f"/api/beds/{bed['id']}")
+    assert [r["bed_label"] for r in client.get("/api/harvests").json()] == ["North bed"] * 3
+    entry = client.get("/api/activity?type=harvest").json()["items"][0]
+    client.delete(f"/api/activity/{entry['id']}")
+    assert len(client.get("/api/harvests").json()) == 2
+
+
 def test_deleting_a_mistake_corrects_the_log(client, bed):
     rows = plant(client, bed, "carrot", spots=((10, 10), (20, 10)), method="seed").json()
     client.delete(f"/api/plants/{rows[0]['id']}")

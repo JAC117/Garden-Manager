@@ -251,6 +251,19 @@ input[type=checkbox], input[type=radio] { width: 18px; height: 18px; margin: 0; 
 .two .rows > li { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 236px); }
 .two { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items: start; }
 
+/* Harvest totals */
+.halves { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.bars { width: 100%; border-collapse: collapse; margin: 4px 0 10px; }
+.bars th, .bars td { padding: 7px 16px; font-weight: 400; text-align: left; }
+.bars th { width: 44%; padding-right: 8px; line-height: 1.3; overflow-wrap: anywhere; } .bars th small { display: block; }
+.bars .length { padding: 7px 0; } .bars .length i { display: block; height: 14px; min-width: 2px; border-radius: 0 4px 4px 0; background: var(--harvest); }
+.bars .sum { width: 1%; white-space: nowrap; text-align: right; }
+.pick {
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: 0; border-top: 1px solid var(--line); background: none;
+  text-align: left; cursor: pointer;
+}
+.pick:hover { background: var(--hover); } .pick > span:nth-child(2) { flex: 1; min-width: 0; } .pick small { display: block; }
+
 /* Planner */
 .filters { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: center; margin-bottom: 14px; }
 .filters input[type=search] { width: 230px; } .filters select { width: auto; }
@@ -327,7 +340,7 @@ dialog form { display: flex; flex-direction: column; min-height: 0; width: 100%;
 @media (max-width: 960px) {
   .bar { gap: 12px; }
   .link-state span { display: none; }
-  .two { grid-template-columns: minmax(0, 1fr); }
+  .two, .halves { grid-template-columns: minmax(0, 1fr); }
   .key { margin-left: 0; }
 }
 @media (max-width: 760px) {
@@ -353,6 +366,7 @@ dialog form { display: flex; flex-direction: column; min-height: 0; width: 100%;
   #toasts { bottom: calc(72px + env(safe-area-inset-bottom)); }
   .month-pick { grid-template-columns: repeat(6, 1fr); }
 }
+@media (max-width: 400px) { .tabs a { font-size: 11px; } }
 @media (prefers-reduced-motion: no-preference) {
   dialog[open] { animation: rise .16s ease-out; }
   @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
@@ -462,7 +476,7 @@ async function api(method, path, body) {
 const S = {
   status: null, crops: [], crop: new Map(), beds: [], feeds: [], water: null, dash: null,
   log: { items: [], next: null, bed: '', type: '', turn: 0, busy: false },
-  plants: [], planner: { search: '', family: '', now: false },
+  plants: [], planner: { search: '', family: '', now: false }, harvests: [], period: '',
   lost: null,  // why the page can't be kept up to date, or null
 };
 
@@ -506,6 +520,7 @@ const load = {
     if (turn === waterTurn || !S.water) S.water = data;
   },
   async dash() { S.dash = await api('GET', 'dashboard'); },
+  async harvests() { S.harvests = await api('GET', 'harvests'); },
   /** The first page, the next one (more), or what is shown already without getting in the way (quiet). */
   async log({ more, quiet } = {}) {
     const { log } = S, shown = log.items.length;
@@ -565,6 +580,10 @@ const unit = {
   weight: grams => imperial() ? (grams < 453.6 ? `${round(grams / 28.3495)} oz` : `${round(grams / 453.592)} lb`)
     : grams < 1000 ? `${round(grams, 0)} g` : `${round(grams / 1000, 2)} kg`,
   volumeName: () => imperial() ? 'US gallons' : 'litres', toLitres: v => imperial() ? v * 3.78541 : v,
+  yield(grams, bed) {
+    const area = bed.width_cm * bed.length_cm / 1e4;
+    return imperial() ? `${round(grams / 453.592 / area / 10.7639, 2)} lb per sq ft` : `${round(grams / 1000 / area, 2)} kg per m²`;
+  },
   weightName: () => imperial() ? 'ounces' : 'grams', toGrams: v => imperial() ? v * 28.3495 : v,
   shortName: () => imperial() ? 'in' : 'cm', toCm: v => imperial() ? v * 2.54 : v,
   fromCm: cm => imperial() ? Number((cm / 2.54).toFixed(1)) : cm,
@@ -607,7 +626,7 @@ async function attempt(job) {
  * Open a modal form. onSubmit receives an object of form values and may throw to show an error.
  * Resolves when the dialog closes, whether or not it was submitted.
  */
-function openDialog({ title, body, submit = 'Save', danger, wide, extra, onSubmit, setup }) {
+function openDialog({ title, body, submit = 'Save', close = 'Done', danger, wide, extra, onSubmit, setup }) {
   return new Promise(resolve => {
     const dialog = document.createElement('dialog');
     dialog.className = wide ? 'wide' : '';
@@ -619,7 +638,7 @@ function openDialog({ title, body, submit = 'Save', danger, wide, extra, onSubmi
       <div class="d-foot">${extra}
         ${onSubmit && html`<button class="btn" type="button" data-close>Cancel</button>
         <button class="btn main${danger ? ' danger' : ''}" type="submit">${submit}</button>`}
-        ${!onSubmit && html`<button class="btn" type="button" data-close>Done</button>`}
+        ${!onSubmit && html`<button class="btn" type="button" data-close>${close}</button>`}
       </div></form>`);
     const form = $('form', dialog), error = $('.d-error', dialog);
     const fail = message => { error.textContent = message; error.hidden = false; error.scrollIntoView({ block: 'nearest' }); };
@@ -1236,7 +1255,7 @@ function jobCards() {
     ${card('basket', harvest.length ? 'Ready to harvest soon' : 'Nothing to harvest yet', harvest.length
       ? html`<ul class="list">${harvest.slice(0, 5).map(h => html`<li class="split"><div><strong>${h.crop_name}${h.count > 1 && ` × ${h.count}`}</strong><br><span class="small muted">${h.bed_name}</span></div>
           <span class="tag ${h.past ? 'due' : h.days <= 0 ? 'ok' : 'plain'}">${h.past ? 'Past its window' : h.days <= 0 ? 'Ready' : `In ${plural(h.days, 'day')}`}</span></li>`)}${more(harvest, 5)}</ul>`
-      : html`<p class="muted">Crops appear here two weeks before their estimated harvest.</p>`, go('#/beds', 'Open beds'))}
+      : html`<p class="muted">Crops appear here two weeks before their estimated harvest.</p>`, html`${go('#/beds', 'Open beds')}${go('#/harvest', 'Totals')}`)}
     ${card('sprout', `Plant in ${MONTHS[month() - 1]}`, html`
       ${sow.length > 0 && html`<h3>Sow seed</h3><p class="muted" style="margin-bottom:8px">${names(sow)}</p>`}
       ${out.length > 0 && html`<h3>Plant seedlings</h3><p class="muted">${names(out)}</p>`}
@@ -1379,6 +1398,66 @@ const feeding = {
       <aside class="card"><div class="card-head">${icon('bell')}<h2>Reminders</h2></div><div class="pane stack" style="padding-top:4px">
         ${service ? html`<p class="small muted" style="overflow-wrap:anywhere">Sent to ${service}</p><button class="btn" data-act="notify-due">Send what's due now</button><button class="btn" data-act="notify-test">Send a test</button>`
           : html`<p class="small muted">Set <b>notification_service</b> in this app's Configuration tab in Home Assistant, for example notify.mobile_app_phone, then restart Garden Manager.</p>`}</div></aside></div>`;
+  },
+};
+
+// ---------------------------------------------------------------- harvest totals
+
+/** The season a day falls in. Summer runs into the new year, so it is named after both. */
+function seasonOf(day) {
+  const [year, m] = day.split('-').map(Number), part = Math.floor(m % 12 / 3), first = m < 3 ? year - 1 : year;
+  return part ? { id: `${year}-${part}`, name: `${['', 'Autumn', 'Winter', 'Spring'][part]} ${year}` }
+    : { id: `${first}-4`, name: `Summer ${first}–${String(first + 1).slice(2)}` };
+}
+
+/** Add up harvests that share an id, given as [id, name]. */
+function addUp(rows, by) {
+  const sums = new Map();
+  for (const row of rows) {
+    const [id, name] = by(row), sum = sums.get(id) ?? { id, name, grams: 0, pieces: 0, times: 0 };
+    sum.grams += row.weight_g ?? 0;
+    sum.pieces += row.quantity ?? 0;
+    sum.times++;
+    sums.set(id, sum);
+  }
+  return [...sums.values()];
+}
+const picked = sum => [sum.grams && unit.weight(sum.grams), sum.pieces && plural(sum.pieces, 'piece')].filter(Boolean);
+
+/** A table whose rows carry a bar for the weight. extra adds to the small print. */
+function harvestBars(title, sums, extra) {
+  const most = Math.max(...sums.map(sum => sum.grams));
+  return html`<section class="card"><div class="card-head"><h2>${title}</h2></div>
+    <table class="bars"><tbody>${sums.map(sum => {
+      const [amount, ...rest] = picked(sum), facts = [...rest, plural(sum.times, 'harvest'), extra?.(sum)].filter(Boolean);
+      return html`<tr><th scope="row">${sum.name}<small class="muted">${facts.join(', ')}</small></th>
+        <td class="length">${sum.grams > 0 && html`<i style="width:${(sum.grams / most * 100).toFixed(1)}%"></i>`}</td><td class="sum nums">${amount ?? html`<span class="muted">Not weighed</span>`}</td></tr>`;
+    })}</tbody></table></section>`;
+}
+
+const harvests = {
+  title: 'Harvest', load: () => Promise.all([load.harvests(), load.beds(), load.plants(), load.crops()]),
+  view() {
+    const log = html`<button class="btn main" data-act="pick-harvest">${icon('basket')}Log harvest</button>`;
+    if (!S.harvests.length) {
+      return html`<div class="head"><div><h1>Harvest</h1></div></div><div class="card empty"><h2>Nothing picked yet</h2>
+        <p>Log what you pick, with a weight or a count, and it is added up here for each crop, bed and season.</p>${log}</div>`;
+    }
+    const rows = S.harvests.map(row => { const day = localDay(row.occurred_at); return { ...row, year: day.slice(0, 4), season: seasonOf(day) }; });
+    const newest = (a, b) => b.id.localeCompare(a.id), heaviest = (a, b) => b.grams - a.grams || b.pieces - a.pieces || a.name.localeCompare(b.name);
+    const seasons = addUp(rows, r => [r.season.id, r.season.name]).sort(newest), years = addUp(rows, r => [r.year, r.year]).sort(newest);
+    if (![...seasons, ...years].some(p => p.id === S.period)) S.period = '';
+    const shown = rows.filter(r => !S.period || S.period === r.year || S.period === r.season.id);
+    const [total] = addUp(shown, () => ['', '']), choice = list => options(list.map(p => [p.id, p.name]), S.period);
+    const crops = addUp(shown, r => [r.crop_id ?? r.crop_name, r.crop_name]).sort(heaviest);
+    const bySeason = addUp(shown, r => [r.season.id, r.season.name]).sort(newest);
+    const byBed = addUp(shown, r => [r.bed_id ?? r.bed_label, r.bed_label]).sort(heaviest), bed = id => S.beds.find(b => b.id === id);
+    return html`<div class="head"><div><h1>Harvest</h1><p>${total.grams || total.pieces ? html`<b>${picked(total).join(' and ')}</b> in ${plural(total.times, 'harvest')}` : plural(total.times, 'harvest')}.</p></div>
+        <div class="actions">${log}</div></div>
+      <div class="filters"><select id="period" data-change="period" aria-label="Period"><option value="">All time</option><optgroup label="Seasons">${choice(seasons)}</optgroup><optgroup label="Years">${choice(years)}</optgroup></select></div>
+      <div class="halves">${harvestBars('By crop', crops)}<div class="stack" style="gap:16px">
+        ${harvestBars('By bed', byBed, sum => bed(sum.id) ? sum.grams > 0 && unit.yield(sum.grams, bed(sum.id)) : 'bed deleted')}
+        ${bySeason.length > 1 && harvestBars('By season', bySeason)}</div></div>`;
   },
 };
 
@@ -1639,16 +1718,33 @@ const groupCheck = (plant, text) => plantedTogether(plant) > 1 && html`<label cl
 const findPlant = id => S.plants.find(p => p.id === Number(id));
 const afterPlant = async () => { await load.plants(); if (!findPlant(Plan.selected)) Plan.selected = null; Plan.draw(); };
 
+/** Choose what was picked, for when no plant has been selected on a plan. */
+const harvestPicker = () => {
+  const first = new Map();  // the planting that is ready first, for each crop in each bed
+  for (const p of S.plants.filter(p => p.planted_on <= today()).sort((a, b) => a.harvest_from.localeCompare(b.harvest_from))) {
+    const key = `${p.bed_id}/${p.crop_id}`;
+    if (!first.has(key)) first.set(key, p);
+  }
+  return openDialog({
+    title: 'What did you pick?', close: 'Cancel',
+    body: first.size ? html`<div>${[...first.values()].map(p => html`<button type="button" class="pick" data-pick="${p.id}">${familyDot(S.crop.get(p.crop_id).family)}<span>${p.crop_name}<small class="muted">${p.bed_name}</small></span>
+        ${p.harvest_from <= today() ? html`<span class="tag ok">Ready</span>` : html`<span class="small muted">Ready ${relDay(p.harvest_from)}</span>`}</button>`)}</div>`
+      : html`<p>Nothing is growing yet. Plant something in a bed first.</p>`,
+    setup(dialog) { $$('[data-pick]', dialog).forEach(b => b.onclick = () => { dialog.close(); harvestDialog(findPlant(b.dataset.pick)); }); },
+  });
+};
+
 const harvestDialog = plant => openDialog({
   title: `Harvest ${plant.crop_name}`, submit: 'Log harvest',
-  body: html`<div class="row">${field(`Weight, ${unit.weightName()}`, html`<input name="weight" type="number" min="0.1" step="any" inputmode="decimal" autofocus>`, 'Optional')}
+  body: html`<p class="muted">From ${plant.bed_name}, ${plant.method === 'seed' ? 'sown' : 'planted'} ${fmtDay(plant.planted_on)}</p>
+    <div class="row">${field(`Weight, ${unit.weightName()}`, html`<input name="weight" type="number" min="0.1" step="any" inputmode="decimal" autofocus>`, 'Optional')}
       ${field('Pieces', html`<input name="quantity" type="number" min="1" step="1" inputmode="numeric">`, 'Optional')}</div>
-    ${field('Notes', html`<textarea name="notes" maxlength="2000"></textarea>`)}
+    ${whenField()}${field('Notes', html`<textarea name="notes" maxlength="2000"></textarea>`)}
     <label class="check"><input type="checkbox" name="finished"><span>Finished, remove from the bed</span></label><div data-group hidden>${groupCheck(plant, 'Remove')}</div>`,
   setup: (dialog, form) => { form.finished.onchange = () => { $('[data-group]', dialog).hidden = !form.finished.checked; }; },
   async onSubmit(v) {
-    await api('POST', `plants/${plant.id}/harvest`, { weight_g: v.weight ? unit.toGrams(num(v.weight)) : null, quantity: num(v.quantity), notes: v.notes, remove: Boolean(v.finished), group: Boolean(v.finished && v.group) });
-    await afterPlant();
+    await api('POST', `plants/${plant.id}/harvest`, { weight_g: v.weight ? unit.toGrams(num(v.weight)) : null, quantity: num(v.quantity), notes: v.notes, occurred_at: v.when || null, remove: Boolean(v.finished), group: Boolean(v.finished && v.group) });
+    await (page === bedPage ? afterPlant() : show());
     toast(v.finished ? 'Harvest logged and plants removed.' : 'Harvest logged.');
   },
 });
@@ -1764,6 +1860,7 @@ const actions = {
   tool({ id }) { if (performance.now() - Plan.draggedAt > 80) Plan.setTool(id); },
   deselect() { Plan.selected = null; Plan.draw(); },
   harvest: ({ id }) => harvestDialog(found(findPlant(id))),
+  'pick-harvest': harvestPicker,
   'edit-plant': ({ id }) => plantDialog(found(findPlant(id))),
   'remove-plant': ({ id }) => removeDialog(found(findPlant(id))),
   'delete-plant': ({ id }) => confirmDialog('Delete this plant?', 'Use this only for a mistake. It is also taken out of the activity log.', 'Delete plant',
@@ -1776,6 +1873,7 @@ const actions = {
 const changes = {
   async 'log-bed'(value) { S.log.bed = value; await load.log(); paint($('#log'), logList()); },
   async 'log-type'(value) { S.log.type = value; await load.log(); paint($('#log'), logList()); },
+  period(value) { S.period = value; return show(); },
   'planner-family'(value) { S.planner.family = value; paint($('#gantt'), gantt()); },
   'palette-pick'(value) { if (value !== (Plan.tool ?? '')) Plan.setTool(value || Plan.tool); },
 };
@@ -1856,7 +1954,7 @@ const theme = {
 
 // ---------------------------------------------------------------- routing and polling
 
-const PAGES = [['', dashboard, 'dashboard'], ['beds', beds, 'grid'], ['watering', watering, 'waterLine'], ['feeding', feeding, 'flask'], ['planner', planner, 'calendar']];
+const PAGES = [['', dashboard, 'dashboard'], ['beds', beds, 'grid'], ['watering', watering, 'waterLine'], ['feeding', feeding, 'flask'], ['harvest', harvests, 'basket'], ['planner', planner, 'calendar']];
 let page = null, visit = 0, drawnOn = '';
 
 function route() {

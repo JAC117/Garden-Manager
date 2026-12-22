@@ -152,6 +152,7 @@ class HarvestIn(Model):
     weight_g: float | None = Field(default=None, gt=0, le=1_000_000)
     quantity: int | None = Field(default=None, ge=1, le=100_000)
     notes: Notes = ""
+    occurred_at: Moment | None = None
     remove: bool = False
     group: bool = False
 
@@ -300,6 +301,10 @@ class Garden:
         if moment.tzinfo is not None:
             return moment
         return moment.replace(tzinfo=self.timezone) if self.timezone else moment.astimezone()
+
+    def day_of(self, moment: str) -> date:
+        """The local day of a stored time."""
+        return parse_utc(moment).astimezone(self.timezone).date()
 
     def planting_time(self, planted_on: date) -> str:
         """Where a planting belongs in the activity log: now, or on its own day when that isn't today.
@@ -897,11 +902,16 @@ def create_app(db: Database | None = None, ha: HAClient | None = None,
 
     @app.post("/api/plants/{plant_id}/harvest")
     def harvest_plant(plant_id: int, harvest: HarvestIn) -> dict[str, Any]:
+        at = garden.to_utc(harvest.occurred_at)
         return db.finish_plant(
-            plant_id, today=garden.today().isoformat(), occurred_at=utc_iso(), harvest=True,
+            plant_id, today=garden.day_of(at).isoformat(), occurred_at=at, harvest=True,
             archive=harvest.remove, group=harvest.group, weight_g=harvest.weight_g,
             quantity=harvest.quantity, notes=harvest.notes,
         )
+
+    @app.get("/api/harvests")
+    def list_harvests() -> list[dict[str, Any]]:
+        return db.list_harvests()
 
     @app.post("/api/plants/{plant_id}/remove")
     def remove_plant(plant_id: int, removal: RemoveIn) -> dict[str, Any]:
