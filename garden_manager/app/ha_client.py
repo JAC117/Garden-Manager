@@ -11,7 +11,7 @@ import asyncio
 import logging
 import os
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
 
 import httpx
@@ -23,6 +23,9 @@ STATE_CACHE_SECONDS = 3.0
 UNAVAILABLE = frozenset({"unavailable", "unknown", ""})
 ON_STATES = frozenset({"on", "open", "opening"})
 RAIN_WORDS = frozenset({"on", "true", "yes", "wet", "rain", "raining", "rainy", "pouring", "paused", "skip"})
+
+# The kinds of forecast a weather entity can give, by its feature flag. The best for daily highs comes first.
+FORECASTS = ((1, "daily"), (4, "twice_daily"), (2, "hourly"))
 
 # Services that turn a watering entity on and off, by entity domain.
 WATER_SERVICES = {
@@ -46,6 +49,10 @@ class HAError(Exception):
 
 class HAUnreachable(HAError):
     """Home Assistant itself didn't answer, so asking for something else won't help either."""
+
+
+class MaybeSent(HAError):
+    """A message was handed over, but nothing says whether it arrived."""
 
 
 def domain_of(entity_id: str) -> str:
@@ -158,6 +165,11 @@ class HomeAssistantClient:
         )
         return data[0] if data else []
 
+    async def get_forecast(self, entity_id: str, kind: str) -> list[dict[str, Any]]:
+        reply = await self._request("POST", "/services/weather/get_forecasts", params={"return_response": "true"},
+                                    json={"entity_id": entity_id, "type": kind})
+        return ((reply.get("service_response") or {}).get(entity_id) or {}).get("forecast") or []
+
     async def get_services(self) -> dict[str, set[str]]:
         rows = await self._request("GET", "/services")
         return {row["domain"]: set(row["services"]) for row in rows}
@@ -196,6 +208,7 @@ class MockHomeAssistantClient:
             ("sensor.herb_bed_soil", "Herb bed soil", "38", moisture),
             ("sensor.backyard_temperature", "Backyard temperature", "31.5",
              {"device_class": "temperature", "unit_of_measurement": "°C"}),
+            ("weather.perth", "Perth", "sunny", {"temperature_unit": "°C", "supported_features": 1}),
         ]
         for entity_id, name, state, attributes in demo:
             self._attributes[entity_id] = {"friendly_name": name, **attributes}
@@ -239,6 +252,12 @@ class MockHomeAssistantClient:
         rows = [(start, earlier[-1])] if earlier else []
         rows += [(at, state) for at, state in changes if start <= at <= end]
         return [{"entity_id": entity_id, "state": state, "last_changed": at.isoformat()} for at, state in rows]
+
+    async def get_forecast(self, entity_id: str, kind: str) -> list[dict[str, Any]]:
+        self._state(entity_id)
+        noon = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
+        return [{"datetime": (noon + timedelta(days=n)).astimezone(UTC).isoformat(), "temperature": high}
+                for n, high in enumerate((34, 39, 41, 36, 31, 30, 32))]
 
     async def get_services(self) -> dict[str, set[str]]:
         return {"switch": {"turn_on", "turn_off"}, "valve": {"open_valve", "close_valve"},
@@ -296,12 +315,44 @@ async def send_notification(ha: HAClient, target: str, title: str, message: str)
     if domain != "notify" or not name:
         raise HAError("The notification service should look like notify.mobile_app_phone.", 400)
     data = {"title": title, "message": message}
-    if name in (await ha.get_services()).get("notify", set()):
+    if name not in (await ha.get_services()).get("notify", set()):
+        if target not in await ha.get_states(fresh=True):
+            raise HAError(f"Home Assistant has no notification service called {target}.", 400)
+        name, data = "send_message", {"entity_id": target, **data}
+    try:
         await ha.call_service("notify", name, data)
-    elif target in await ha.get_states(fresh=True):
-        await ha.call_service("notify", "send_message", {"entity_id": target, **data})
-    else:
-        raise HAError(f"Home Assistant has no notification service called {target}.", 400)
+    except HAError as err:
+        if err.refused:
+            raise
+        raise MaybeSent(f"{err} The message may have arrived all the same.", err.status) from err
+
+
+async def daily_highs(ha: HAClient, entity_id: str, timezone: tzinfo | None) -> dict[date, float]:
+    """The highest temperature, in °C, that a weather entity forecasts for each local day."""
+    try:
+        state = await ha.get_state(entity_id)
+    except HAError as err:
+        if err.status != 404:
+            raise
+        raise HAError(f"Home Assistant has no entity called {entity_id}.", 404, refused=True) from err
+    attributes, name = state.get("attributes") or {}, friendly_name(state)
+    if state["state"].lower() == "unavailable":
+        raise HAError(f"{name} is unavailable in Home Assistant, so there is no forecast.")
+    kind = next((kind for flag, kind in FORECASTS if (attributes.get("supported_features") or 0) & flag), None)
+    if kind is None:
+        raise HAError(f"{name} doesn't give a forecast. Choose another weather service.", 400)
+    highs: dict[date, float] = {}
+    for entry in await ha.get_forecast(entity_id, kind):
+        high, moment = entry.get("temperature"), entry.get("datetime")
+        if high is None or not moment:
+            continue
+        at = datetime.fromisoformat(moment)
+        day = (at.astimezone(timezone) if at.tzinfo else at).date()
+        celsius = (high - 32) / 1.8 if attributes.get("temperature_unit") == "°F" else high
+        highs[day] = max(celsius, highs.get(day, celsius))
+    if not highs:
+        raise HAError(f"{name} didn't give a forecast.")
+    return highs
 
 
 def rain_skip_active(entity_id: str, state: str, threshold: float) -> bool | None:

@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
@@ -29,7 +29,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from . import ha_client
 from .database import DEFAULT_ZONE, Conflict, Database, NotFound, format_dose, parse_utc, utc_iso
 from .ha_client import (
-    HAClient, HAError, HAUnreachable, changed_at, domain_of, friendly_name, is_on, water_reading,
+    HAClient, HAError, HAUnreachable, MaybeSent, changed_at, domain_of, friendly_name, is_on, water_reading,
 )
 
 VERSION = "1.0.1"
@@ -45,11 +45,21 @@ MAX_WATER_MINUTES = 180
 CONFIRM_SECONDS = 3  # how long Turn off waits for the device to say that it is off
 SETTLE = timedelta(minutes=2)
 HA_STARTING = "Home Assistant is still starting."
+REMINDER_SECONDS = 30
+REMINDER_WINDOW = timedelta(hours=3)  # how late a reminder may still go out when it couldn't in time
+RETRY_MINUTES = (1, 5, 15, 30, 60)
+FORECAST_SECONDS = 1800
+FORECAST_KEEPS = 6 * 3600  # how long a forecast is used when there is no newer one
+HOT_DAYS_AHEAD = 3
+NEW_PLANT_DAYS = 21  # a plant this young is among the first to suffer from heat
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 MM_PER_UNIT = {"in": 25.4, "cm": 10.0}
 DEFAULT_RAIN_MM = 5.0
 DEFAULT_SOIL_LIMIT = 25.0  # percent, and only a starting point, as sensors differ a lot
 DEFAULT_ROTATION_YEARS = 3
 DEFAULT_OPTIONS = {"climate_zone": DEFAULT_ZONE, "notification_service": "", "default_unit": "metric"}
+
+type Message = tuple[str, str]  # title and text
 
 log = logging.getLogger("garden_manager")
 
@@ -75,6 +85,8 @@ Compass = Literal["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 Month = Annotated[int, Field(ge=1, le=12)]
 WaterEntity = Annotated[str, Field(pattern=r"^(switch|valve|script)\.[a-z0-9_]+$", max_length=255)]
 SensorEntity = Annotated[str, Field(pattern=r"^(binary_sensor|sensor)\.[a-z0-9_]+$", max_length=255)]
+WeatherEntity = Annotated[str, Field(pattern=r"^weather\.[a-z0-9_]+$", max_length=255)]
+ClockTime = Annotated[str, Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")]
 Notes = Annotated[str, Field(max_length=2000)]
 
 
@@ -221,6 +233,21 @@ class RainSettings(Model):
     rain_threshold: float = Field(default=DEFAULT_RAIN_MM, gt=0, le=1000)
 
 
+class ReminderSettings(Model):
+    daily: bool = False
+    daily_at: ClockTime = "07:00"
+    heat: bool = False
+    heat_at: ClockTime = "18:00"  # the evening before
+    heat_from: float = Field(default=38.0, ge=20, le=60)  # °C
+    weather_entity: WeatherEntity | None = None
+
+    @model_validator(mode="after")
+    def _has_forecast(self) -> ReminderSettings:
+        if self.heat and not self.weather_entity:
+            raise ValueError("Choose where the forecast comes from.")
+        return self
+
+
 def apply_changes(model: type[Model], current: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:
     """Validate a partial update as if the whole record had been sent."""
     try:
@@ -299,6 +326,12 @@ class Garden:
         self._closing: dict[int, Closing] = {}  # by run id
         self._water_lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
+        self._reminder_lock = asyncio.Lock()
+        self._configured = False  # whether Home Assistant has told its time zone
+        self._retries: dict[str, tuple[int, datetime]] = {}  # failed tries of a reminder, and when the next one is
+        self.highs: dict[date, float] = {}  # forecast highs in °C
+        self.forecast_error: str | None = None
+        self._forecast_at = self._forecast_due = float("-inf")
 
     def now(self) -> datetime:
         return datetime.now(UTC).astimezone(self.timezone)
@@ -342,6 +375,7 @@ class Garden:
                 self.timezone = ZoneInfo(name)
             except (OSError, ValueError, LookupError):
                 log.warning("Unknown time zone %r, using the system time zone", name)
+        self._configured = True
 
     # A run is stored before anything is switched on, and it stays active until the device itself
     # says that it is off. So neither a crash here nor a device that is offline when the time is up
@@ -699,22 +733,186 @@ class Garden:
             ],
         }
 
-    def reminder_text(self) -> str:
-        """The due reminder as plain text, or an empty string when nothing is due."""
-        due, lines = self.due_summary(), []
-        if due["feeds_due"]:
-            lines.append("Feeds due:")
-            for feed in due["feeds_due"]:
-                where = " in ".join(filter(None, (feed["crop_name"], feed["bed_name"])))
-                late = (self.today() - date.fromisoformat(feed["next_due"])).days
-                dose = f", {text}" if (text := format_dose(feed)) else ""
-                overdue = f" ({late} {'day' if late == 1 else 'days'} overdue)" if late else ""
-                lines.append(f"• {feed['product']} for {where}{dose}{overdue}")
-        ready = [g for g in due["harvest"] if g["days"] <= 0 and not g["past"]]
-        if ready:
-            lines.append("Ready to harvest:")
-            lines += [f"• {g['crop_name']} in {g['bed_name']}" for g in ready]
-        return "\n".join(lines)
+    # Automatic reminders go out once a day each. When one can't be sent it is tried again, further and
+    # further apart, for as long as it is still useful. One that may have arrived isn't sent twice.
+
+    def reminder_settings(self) -> ReminderSettings:
+        return ReminderSettings.model_validate(self.db.get_setting("reminders", {}))
+
+    async def save_reminders(self, settings: ReminderSettings) -> None:
+        """Store the settings. A reminder that was switched on or moved starts the next time its hour comes."""
+        async with self._reminder_lock:
+            if settings.heat:
+                await self._read_forecast(settings.weather_entity)
+            before = await run_in_threadpool(self.reminder_settings)
+            state, now = await run_in_threadpool(self.db.get_setting, "reminded", {}), self.now()
+            for kind in ("daily", "heat"):
+                at = getattr(settings, f"{kind}_at")
+                if getattr(settings, kind) and (not getattr(before, kind) or at != getattr(before, f"{kind}_at")):
+                    done = now.date().isoformat() if now.time() >= time.fromisoformat(at) else None
+                    state[kind] = state.get(kind, {}) | {"day": done, "error": None}
+                    self._retries.pop(kind, None)
+            await run_in_threadpool(self.db.set_setting, "reminders", settings.model_dump())
+            await run_in_threadpool(self.db.set_setting, "reminded", state)
+
+    async def _read_forecast(self, entity_id: str | None) -> None:
+        if not self._configured:
+            await self.refresh_config()  # its time zone decides on which day a forecast falls
+        self.highs = await ha_client.daily_highs(self.ha, entity_id or "", self.timezone)
+        self.forecast_error, self._forecast_at = None, monotonic()
+        self._forecast_due = self._forecast_at + FORECAST_SECONDS
+
+    async def check_reminders(self) -> None:
+        """Send the automatic reminders whose time has come, and keep the forecast fresh."""
+        async with self._reminder_lock:
+            settings = await run_in_threadpool(self.reminder_settings)
+            if not (settings.daily or settings.heat):
+                return
+            if not self._configured:
+                await self.refresh_config()  # without its time zone, the time of day means nothing
+            if settings.heat and monotonic() >= self._forecast_due:
+                try:
+                    await self._read_forecast(settings.weather_entity)
+                except HAError as err:
+                    self.forecast_error, self._forecast_due = str(err), monotonic() + 120
+            if not self.options["notification_service"]:
+                return
+            if settings.daily:
+                await self._remind("daily", settings.daily_at, self._daily_reminder)
+            if settings.heat:
+                await self._remind("heat", settings.heat_at, lambda _: self._heat_reminder(settings.heat_from))
+
+    async def _remind(self, kind: str, at: str,
+                      compose: Callable[[dict[str, Any]], Awaitable[tuple[Message | None, dict[str, Any]]]]) -> None:
+        """Send one reminder if it is due. compose gives the message, if any, and what to remember."""
+        now = self.now()
+        start = datetime.combine(now.date(), time.fromisoformat(at), now.tzinfo)
+        tries, again = self._retries.get(kind, (0, start))
+        if again < start:  # that was another day
+            tries, again = 0, start
+        state = await run_in_threadpool(self.db.get_setting, "reminded", {})
+        mine, today = state.get(kind, {}), now.date().isoformat()
+        if mine.get("day") == today or not (again <= now < start + REMINDER_WINDOW):
+            return
+        try:
+            message, result = await compose(mine)
+            result |= {"day": today, "error": None}
+            if message:
+                try:
+                    target = await self.notify(*message)
+                    log.info("Sent the %s reminder to %s", kind, target)
+                except MaybeSent as err:
+                    result["error"] = str(err)
+        except (HAError, Conflict) as err:
+            log.warning("The %s reminder couldn't be sent: %s", kind, err)
+            result = {"error": str(err)}
+            wait = RETRY_MINUTES[min(tries, len(RETRY_MINUTES) - 1)]
+            self._retries[kind] = (tries + 1, now + timedelta(minutes=wait))
+        await run_in_threadpool(self.db.set_setting, "reminded", state | {kind: mine | result})
+
+    async def daily_message(self, told: Collection[int] = ()) -> tuple[str, list[int]]:
+        """What there is to do today, or nothing, and the ids of all plants that are ready to pick.
+
+        Plants in told have been mentioned before, so they are left out.
+        """
+        overview = await self.watering_overview()
+        if overview["error"]:
+            raise HAError(overview["error"])
+        dry = [z for z in overview["zones"] if z["soil"] and z["soil"]["dry"]]
+        return await run_in_threadpool(self._due_text, told, dry)
+
+    def _due_text(self, told: Collection[int], dry: list[dict[str, Any]]) -> tuple[str, list[int]]:
+        today = self.today()
+
+        def feed_line(feed: dict[str, Any]) -> str:
+            where = " in ".join(filter(None, (feed["crop_name"], feed["bed_name"])))
+            late = (today - date.fromisoformat(feed["next_due"])).days
+            dose = f", {text}" if (text := format_dose(feed)) else ""
+            overdue = f" ({late} {'day' if late == 1 else 'days'} overdue)" if late else ""
+            return f"{feed['product']} for {where}{dose}{overdue}"
+
+        def soil_line(zone: dict[str, Any]) -> str:
+            soil = zone["soil"]
+            reading = "" if soil["value"] is None else f", {soil['value']:g} {soil['unit']}".rstrip()
+            return f"{zone['bed_name']}{reading}"
+
+        ripe = [p for p in self.db.list_plants() if p["harvest_from"] <= today.isoformat() <= p["harvest_to"]]
+        ripe.sort(key=lambda p: p["harvest_from"])
+        news = [f"{p['crop_name']} in {p['bed_name']}" for p in ripe if p["id"] not in told]
+        lists = {
+            "Feeds due:": [feed_line(f) for f in self.db.list_feeds() if f["next_due"] <= today.isoformat()],
+            "Ready to harvest:": dict.fromkeys(news),
+            "Dry soil:": [soil_line(z) for z in dry],
+        }
+        lines = [line for title, items in lists.items() if items for line in (title, *(f"• {i}" for i in items))]
+        return "\n".join(lines), [p["id"] for p in ripe]
+
+    async def _daily_reminder(self, state: dict[str, Any]) -> tuple[Message | None, dict[str, Any]]:
+        text, ripe = await self.daily_message(state.get("told", ()))
+        return ("In the garden today", text) if text else None, {"told": ripe}
+
+    def hot_days(self, heat_from: float) -> list[tuple[date, float]]:
+        """Today and the next few days, as far as they are forecast to be hot."""
+        if monotonic() - self._forecast_at > FORECAST_KEEPS:
+            return []
+        days = [self.today() + timedelta(days=n) for n in range(HOT_DAYS_AHEAD + 1)]
+        return [(day, self.highs[day]) for day in days if self.highs.get(day, -100) >= heat_from]
+
+    def heat_risk(self) -> list[dict[str, Any]]:
+        """What is growing that suffers first on a hot day: crops that like shade, then new plants."""
+        today, crops = self.today(), {c["id"]: c for c in self.db.list_crops()}
+        found: dict[tuple[int, str], dict[str, Any]] = {}
+        for plant in self.db.list_plants():
+            age = (today - date.fromisoformat(plant["planted_on"])).days
+            shade = crops.get(plant["crop_id"], {}).get("sun") == "Part Shade"
+            if age >= 0 and (shade or age <= NEW_PLANT_DAYS):
+                row = found.setdefault((plant["bed_id"], plant["crop_id"]), {
+                    "crop_name": plant["crop_name"], "bed_name": plant["bed_name"], "new": not shade, "age": age})
+                row["age"] = min(age, row["age"])
+        return sorted(found.values(), key=lambda r: (r["new"], r["crop_name"], r["bed_name"]))
+
+    def degrees(self, celsius: float) -> str:
+        return f"{celsius * 1.8 + 32:.0f} °F" if self.options["default_unit"] == "imperial" else f"{celsius:.0f} °C"
+
+    async def _heat_reminder(self, heat_from: float) -> tuple[Message | None, dict[str, Any]]:
+        tomorrow = self.today() + timedelta(days=1)
+        if monotonic() - self._forecast_at > FORECAST_KEEPS:
+            raise HAError(self.forecast_error or "There is no recent forecast.")
+        if tomorrow not in self.highs:
+            raise HAError("The forecast doesn't cover tomorrow.")
+        hot, plants = dict(self.hot_days(heat_from)), await run_in_threadpool(self.db.list_plants)
+        if tomorrow not in hot or not any(p["planted_on"] <= tomorrow.isoformat() for p in plants):
+            return None, {}
+        lines = ["Water early in the morning, and put up shade cloth if you have it."]
+        if risk := await run_in_threadpool(self.heat_risk):
+            lines.append("Look after these first:")
+            for row in risk:
+                age = {0: "today", 1: "yesterday"}.get(row["age"], f"{row['age']} days ago")
+                note = f", planted {age}" if row["new"] else ""
+                lines.append(f"• {row['crop_name']} in {row['bed_name']}{note}")
+        later = [f"{self.degrees(high)} on {WEEKDAYS[day.weekday()]}" for day, high in hot.items() if day > tomorrow]
+        if later:
+            lines.append(f"More heat after that: {' and '.join(later)}.")
+        return (f"Hot day tomorrow: {self.degrees(hot[tomorrow])}", "\n".join(lines)), {}
+
+    def reminders_overview(self) -> dict[str, Any]:
+        """The settings, when each reminder is next, what went wrong last, and the hot days ahead."""
+        settings, state, now = self.reminder_settings(), self.db.get_setting("reminded", {}), self.now()
+        upcoming, errors = {}, []
+        for kind in ("daily", "heat"):
+            if getattr(settings, kind):
+                mine = state.get(kind, {})
+                start = datetime.combine(now.date(), time.fromisoformat(getattr(settings, f"{kind}_at")), now.tzinfo)
+                done = mine.get("day") == now.date().isoformat() or now >= start + REMINDER_WINDOW
+                upcoming[kind] = (start + timedelta(days=1) if done else start).isoformat()
+                errors += [mine["error"]] if mine.get("error") else []
+        hot = self.hot_days(settings.heat_from) if settings.heat else []
+        return settings.model_dump() | {
+            "service": self.options["notification_service"], "next": upcoming, "errors": errors,
+            "forecast_error": self.forecast_error if settings.heat else None,
+            "hot": [{"day": day.isoformat(), "high": round(high, 1)} for day, high in hot],
+            "at_risk": self.heat_risk() if hot else [],
+        }
 
     async def notify(self, title: str, message: str) -> str:
         target = self.options["notification_service"]
@@ -794,6 +992,7 @@ def create_app(db: Database | None = None, ha: HAClient | None = None,
         jobs = [
             asyncio.create_task(repeat(garden.check_runs, TICK_SECONDS, "Watering check")),
             asyncio.create_task(repeat(sync_job, SYNC_SECONDS, "Home Assistant sync")),
+            asyncio.create_task(repeat(garden.check_reminders, REMINDER_SECONDS, "Reminders")),
         ]
         yield
         for job in jobs:
@@ -1073,6 +1272,15 @@ def create_app(db: Database | None = None, ha: HAClient | None = None,
         ]
         return sorted(rows, key=lambda r: (str(r["name"]).lower(), r["entity_id"]))
 
+    @app.get("/api/reminders")
+    def reminders() -> dict[str, Any]:
+        return garden.reminders_overview()
+
+    @app.put("/api/reminders")
+    async def set_reminders(settings: ReminderSettings) -> dict[str, Any]:
+        await garden.save_reminders(settings)
+        return await run_in_threadpool(garden.reminders_overview)
+
     @app.post("/api/notifications/test")
     async def test_notification() -> dict[str, str]:
         target = await garden.notify("Garden Manager", "Test message. Reminders will arrive here.")
@@ -1080,7 +1288,7 @@ def create_app(db: Database | None = None, ha: HAClient | None = None,
 
     @app.post("/api/notifications/due")
     async def due_notification() -> dict[str, str | None]:
-        message = await run_in_threadpool(garden.reminder_text)
+        message, _ = await garden.daily_message()
         if not message:
             return {"sent_to": None}
         return {"sent_to": await garden.notify("In the garden today", message)}
