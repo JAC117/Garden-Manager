@@ -2,7 +2,7 @@
 
 A Home Assistant app (formerly called an add-on) for planning and running a vegetable garden. It opens in the Home Assistant sidebar and stores everything on your own machine.
 
-- **Dashboard:** feeds that are due, zones that are watering, crops nearly ready to pick, what to plant this month, and one activity log.
+- **Dashboard:** feeds that are due, zones that are watering, dry beds, hot days ahead, crops nearly ready to pick, what to plant this month, and one activity log.
 - **Beds:** a to-scale plan of each bed on a 10 cm grid. Click to place a plant or drag to plant a row. Good and poor neighbours are marked as you go, and so is planting the same family in the same spot too soon. Click an empty spot to see which crops fit there.
 - **Watering:** link beds to `switch`, `valve` or `script` entities, water for a set time, log hand watering, show when a rain sensor says to skip, and see which beds are dry from soil moisture sensors.
 - **Feeding:** repeating schedules with dose rates and a dilution calculator.
@@ -22,7 +22,20 @@ You need Home Assistant OS, because only it can run apps.
 4. Open **Garden Manager** under **Local apps** and select **Install**. The first build takes a few minutes.
 5. Select **Start**, then turn on **Show in sidebar**.
 
-To update, copy the new folder over the old one, check for updates again and select **Update**. Your garden is kept. [CHANGELOG.md](CHANGELOG.md) lists what changed. If you edit the files yourself, raise `version` in `config.yaml` so that Home Assistant sees an update.
+### First steps
+
+1. On **Beds**, select **Add bed** and enter its size. Choose a crop from the list, then click the bed to plant it. For something that is already growing, set **Date planted** first.
+2. On **Watering**, select the link button beside a bed to connect its valve, rain sensor or soil moisture sensor. A bed works without any of them.
+3. On **Feeding**, select **Add schedule** for each product you use.
+4. On the dashboard, select **Reminders** to choose what you want to be told, and when.
+
+### Update
+
+1. Make a backup in Home Assistant. An older version can't open a garden that a newer one has used, so without a backup you can't go back.
+2. Copy the new `garden_manager` folder over the old one.
+3. Choose **Check for updates** in the app store again, open Garden Manager and select **Update**. Your garden is kept.
+
+[CHANGELOG.md](CHANGELOG.md) lists what changed. If you edit the files yourself, raise `version` in `config.yaml` so that Home Assistant sees an update.
 
 ## Options
 
