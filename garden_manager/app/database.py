@@ -148,6 +148,8 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_runs_entity ON water_runs(entity_id, started_at);
     CREATE UNIQUE INDEX idx_runs_one_active ON water_runs(entity_id) WHERE status = 'active';
     """,
+    # A deleted crop is kept, out of sight, while plants that have left their bed still refer to it.
+    "ALTER TABLE crops ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;",
 )
 
 CROP_MONTHS = ("sow_months", "transplant_months", "harvest_months")
@@ -337,10 +339,11 @@ class Database:
 
     @staticmethod
     def _crops(conn: sqlite3.Connection, crop_id: str | None = None) -> list[dict[str, Any]]:
-        where, params = ("WHERE id = ?", (crop_id,)) if crop_id else ("", ())
-        rows = conn.execute(f"SELECT * FROM crops {where} ORDER BY name COLLATE NOCASE", params)
+        one = crop_id is not None
+        where, params = ("AND id = ?", (crop_id,)) if one else ("", ())
+        rows = conn.execute(f"SELECT * FROM crops WHERE is_deleted = 0 {where} ORDER BY name COLLATE NOCASE", params)
         crops = {r["id"]: _crop_dict(r) for r in rows}
-        where, params = ("WHERE ? IN (crop_a, crop_b)", (crop_id,)) if crop_id else ("", ())
+        where, params = ("WHERE ? IN (crop_a, crop_b)", (crop_id,)) if one else ("", ())
         fields = {kind: field for field, kind in CROP_LINKS.items()}
         for row in conn.execute(f"SELECT * FROM crop_links {where} ORDER BY crop_a, crop_b", params):
             for own, other in ((row["crop_a"], row["crop_b"]), (row["crop_b"], row["crop_a"])):
@@ -365,7 +368,7 @@ class Database:
     @staticmethod
     def _set_links(conn: sqlite3.Connection, crop_id: str, values: dict[str, Any]) -> None:
         good, bad = set(values["companions"]), set(values["antagonists"])
-        known = {r["id"] for r in conn.execute("SELECT id FROM crops")}
+        known = {r["id"] for r in conn.execute("SELECT id FROM crops WHERE is_deleted = 0")}
         if (good | bad) - known:
             raise Conflict("Companions and antagonists must be crops in the list.")
         if crop_id in good | bad:
@@ -425,14 +428,18 @@ class Database:
             crop = self._crop(conn, crop_id)
             if not crop["is_custom"]:
                 raise Conflict("Supplied crops can't be deleted.")
-            used = conn.execute(
-                "SELECT (SELECT COUNT(*) FROM plants WHERE crop_id = ?) "
-                "+ (SELECT COUNT(*) FROM feeds WHERE crop_id = ?) AS n",
-                (crop_id, crop_id),
-            ).fetchone()["n"]
-            if used:
-                raise Conflict(f"{crop['name']} is used by plants or feeding schedules, so it was kept.")
-            conn.execute("DELETE FROM crops WHERE id = ?", (crop_id,))
+            beds = [r["name"] for r in conn.execute(
+                "SELECT DISTINCT b.name FROM plants p JOIN beds b ON b.id = p.bed_id "
+                "WHERE p.crop_id = ? AND p.archived_on IS NULL ORDER BY b.name", (crop_id,))]
+            if beds:
+                raise Conflict(f"{crop['name']} is still planted in {' and '.join(beds)}. Remove those plants first.")
+            if conn.execute("SELECT 1 FROM feeds WHERE crop_id = ?", (crop_id,)).fetchone():
+                raise Conflict(f"{crop['name']} has a feeding schedule. Change or delete that first.")
+            if conn.execute("SELECT 1 FROM plants WHERE crop_id = ?", (crop_id,)).fetchone():
+                conn.execute("DELETE FROM crop_links WHERE ? IN (crop_a, crop_b)", (crop_id,))
+                conn.execute("UPDATE crops SET is_deleted = 1 WHERE id = ?", (crop_id,))
+            else:
+                conn.execute("DELETE FROM crops WHERE id = ?", (crop_id,))
 
     # ------------------------------------------------------------------ beds
 
@@ -534,7 +541,8 @@ class Database:
                                         {**values, **spot, "log_id": log_id, "created_at": utc_iso()}))
             return [self._plant(conn, i) for i in ids]
 
-    def update_plant(self, plant_id: int, values: dict[str, Any]) -> dict[str, Any]:
+    def update_plant(self, plant_id: int, values: dict[str, Any], logged_at: str) -> dict[str, Any]:
+        """Change a plant. logged_at is where its planting date belongs in the activity log."""
         with self.connect() as conn:
             plant = self._plant(conn, plant_id)
             if "x_cm" in values or "y_cm" in values:
@@ -542,19 +550,47 @@ class Database:
                 self._check_position(conn, bed, values.get("x_cm", plant["x_cm"]),
                                      values.get("y_cm", plant["y_cm"]), ignore_id=plant_id)
             self._update(conn, "plants", PLANT_COLUMNS, plant_id, values)
+            changed = self._plant(conn, plant_id)
+            if any(plant[key] != changed[key] for key in ("planted_on", "method")):
+                self._relog_planting(conn, plant, changed, logged_at)
             return self._plant(conn, plant_id)
+
+    def _relog_planting(self, conn: sqlite3.Connection, old: dict[str, Any], new: dict[str, Any],
+                        logged_at: str) -> None:
+        """Move a plant whose date or method was corrected to the planting entry where it now belongs."""
+        entry = conn.execute("SELECT * FROM activity_logs WHERE id = ?", (old["log_id"],)).fetchone()
+        if entry is None:
+            return  # the entry was deleted from the log, so leave it at that
+        twin = conn.execute(
+            "SELECT log_id FROM plants WHERE bed_id = ? AND crop_id = ? AND planted_on = ? AND method = ? "
+            "AND id != ? AND log_id != ? ORDER BY id LIMIT 1",
+            (new["bed_id"], new["crop_id"], new["planted_on"], new["method"], new["id"], old["log_id"]),
+        ).fetchone()
+        log_id = twin["log_id"] if twin else self._log(
+            conn, type="planting", source="manual", title="", notes=new["variety"],
+            occurred_at=logged_at if new["planted_on"] != old["planted_on"] else entry["occurred_at"],
+            bed_id=new["bed_id"], bed_name=new["bed_name"], crop_id=new["crop_id"],
+        )
+        conn.execute("UPDATE plants SET log_id = ? WHERE id = ?", (log_id, new["id"]))
+        self._recount_planting(conn, log_id, new)
+        self._recount_planting(conn, old["log_id"], old)
+
+    @staticmethod
+    def _recount_planting(conn: sqlite3.Connection, log_id: int | None, plant: dict[str, Any]) -> None:
+        """Make a planting entry match the plants that belong to it, or drop it when none are left."""
+        left = conn.execute("SELECT COUNT(*) AS n FROM plants WHERE log_id = ?", (log_id,)).fetchone()["n"]
+        if left:
+            conn.execute("UPDATE activity_logs SET quantity = ?, title = ? WHERE id = ?",
+                         (left, _planting_title(plant["method"], left, plant["crop_name"]), log_id))
+        else:
+            conn.execute("DELETE FROM activity_logs WHERE id = ?", (log_id,))
 
     def delete_plant(self, plant_id: int) -> None:
         """Erase a plant that was placed by mistake and correct its planting entry."""
         with self.connect() as conn:
             plant = self._plant(conn, plant_id)
             conn.execute("DELETE FROM plants WHERE id = ?", (plant_id,))
-            left = conn.execute("SELECT COUNT(*) AS n FROM plants WHERE log_id = ?", (plant["log_id"],)).fetchone()["n"]
-            if left:
-                conn.execute("UPDATE activity_logs SET quantity = ?, title = ? WHERE id = ?",
-                             (left, _planting_title(plant["method"], left, plant["crop_name"]), plant["log_id"]))
-            else:
-                conn.execute("DELETE FROM activity_logs WHERE id = ?", (plant["log_id"],))
+            self._recount_planting(conn, plant["log_id"], plant)
 
     def _same_planting(self, conn: sqlite3.Connection, plant: dict[str, Any], group: bool) -> list[int]:
         """Ids of the plant, plus everything planted with it when group is set."""
@@ -589,6 +625,10 @@ class Database:
                 )
                 self._log(conn, type="removal", title=f"Removed {count}{plant['crop_name']}",
                           quantity=len(ids), notes=reason if not harvest else "", **common)
+                if plant["planted_on"] > today:  # only planned, so it never went in
+                    for one in [self._plant(conn, i) for i in ids]:
+                        conn.execute("UPDATE plants SET log_id = NULL WHERE id = ?", (one["id"],))
+                        self._recount_planting(conn, one["log_id"], one)
             return {"plant": self._plant(conn, plant_id), "affected": len(ids) if archive else 1}
 
     # ------------------------------------------------------------------ feeds
@@ -686,7 +726,9 @@ class Database:
 
     def list_activity(self, *, bed_id: int | None = None, types: list[str] | None = None,
                       before: tuple[str, int] | None = None, limit: int = 50) -> list[dict[str, Any]]:
-        where, params = ["a.hidden = 0"], []
+        """Entries, newest first. A planting that is dated ahead is left out until its day."""
+        where = ["a.hidden = 0", "a.occurred_at <= ?"]
+        params: list[Any] = [utc_iso(datetime.now(UTC) + timedelta(minutes=5))]
         if bed_id is not None:
             where.append("a.bed_id = ?")
             params.append(bed_id)
@@ -744,15 +786,18 @@ class Database:
 
     def update_run(self, run_id: int, **values: Any) -> None:
         with self.connect() as conn:
-            self._update(conn, "water_runs", ("ends_at", "ended_at", "status", "last_error"), run_id, values)
+            self._update(conn, "water_runs", ("ends_at", "ended_at", "minutes", "status", "last_error"), run_id, values)
 
-    def run_near(self, entity_id: str, start: datetime, tolerance: timedelta) -> bool:
-        """Whether Garden Manager itself started this entity around the given time."""
+    def run_covers(self, entity_id: str, begun: datetime, tolerance: timedelta) -> bool:
+        """Whether an entity that came on at this moment did so for one of Garden Manager's own runs.
+
+        A slow valve reports that it opened well after the run started, so any time up to its end counts.
+        """
         with self.connect() as conn:
             return conn.execute(
-                "SELECT 1 FROM water_runs WHERE entity_id = ? AND status != 'failed' "
-                "AND started_at BETWEEN ? AND ?",
-                (entity_id, utc_iso(start - tolerance), utc_iso(start + tolerance)),
+                "SELECT 1 FROM water_runs WHERE entity_id = ? AND status != 'failed' AND started_at <= ? "
+                "AND (started_at >= ? OR ended_at IS NULL OR ended_at >= ?)",
+                (entity_id, utc_iso(begun + tolerance), utc_iso(begun - tolerance), utc_iso(begun)),
             ).fetchone() is not None
 
 
@@ -769,6 +814,7 @@ def _crop_dict(row: sqlite3.Row) -> dict[str, Any]:
         crop[column] = json.loads(crop[column])
     crop["is_custom"] = bool(crop["is_custom"])
     crop["is_edited"] = bool(crop["is_edited"])
+    del crop["is_deleted"]
     return crop
 
 

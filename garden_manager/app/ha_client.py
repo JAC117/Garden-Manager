@@ -33,11 +33,19 @@ WATER_SERVICES = {
 
 
 class HAError(Exception):
-    """A Home Assistant request failed. The message is written for the person using the app."""
+    """A Home Assistant request failed. The message is written for the person using the app.
 
-    def __init__(self, message: str, status: int = 502) -> None:
+    refused means that Home Assistant answered without acting. After any other failure the
+    request may still have had an effect.
+    """
+
+    def __init__(self, message: str, status: int = 502, refused: bool = False) -> None:
         super().__init__(message)
-        self.status = status
+        self.status, self.refused = status, refused
+
+
+class HAUnreachable(HAError):
+    """Home Assistant itself didn't answer, so asking for something else won't help either."""
 
 
 def domain_of(entity_id: str) -> str:
@@ -50,6 +58,26 @@ def friendly_name(state: dict[str, Any]) -> str:
 
 def is_on(state: str) -> bool:
     return state.lower() in ON_STATES
+
+
+def water_reading(state: dict[str, Any]) -> str:
+    """What an entity says about the water: on, off, unknown or unavailable.
+
+    A valve that is still closing counts as on. Unavailable means that Home Assistant can't
+    pass commands on. Unknown means that it can, but the device doesn't report back.
+    """
+    word = state["state"].lower()
+    if is_on(word) or word == "closing":
+        return "on"
+    if word in {"off", "closed"}:
+        return "off"
+    return "unavailable" if word == "unavailable" else "unknown"
+
+
+def changed_at(state: dict[str, Any]) -> datetime:
+    """When a state last changed. One without a time counts as long ago."""
+    moment = state.get("last_changed")
+    return datetime.fromisoformat(moment) if moment else datetime.min.replace(tzinfo=UTC)
 
 
 class HomeAssistantClient:
@@ -77,18 +105,21 @@ class HomeAssistantClient:
         try:
             response = await self._http.request(method, path, **kwargs)
         except httpx.TimeoutException as err:
-            raise HAError("Home Assistant took too long to answer.", 504) from err
+            raise HAUnreachable("Home Assistant took too long to answer.", 504) from err
         except httpx.HTTPError as err:
             log.debug("Home Assistant request failed: %r", err)
-            raise HAError("Can't reach Home Assistant. It may be restarting.") from err
+            raise HAUnreachable("Can't reach Home Assistant. It may be restarting.") from err
+        if response.status_code in {502, 503, 504}:  # the Supervisor answers for a Core that is down
+            raise HAUnreachable("Can't reach Home Assistant. It may be restarting.")
         if response.status_code == 401:
-            raise HAError("Home Assistant rejected the access token. Restart Garden Manager.")
+            raise HAError("Home Assistant rejected the access token. Restart Garden Manager.", refused=True)
         if response.status_code == 404:
-            raise HAError("Home Assistant doesn't know that entity or address.", 404)
+            raise HAError("Home Assistant doesn't know that entity or address.", 404, refused=True)
         if response.is_error:
             detail = response.text.strip()[:200]
             log.warning("%s %s returned %s: %s", method, path, response.status_code, detail)
-            raise HAError(f"Home Assistant returned an error ({response.status_code}).")
+            raise HAError(f"Home Assistant returned an error ({response.status_code}).",
+                          refused=response.is_client_error)
         try:
             return response.json()
         except ValueError as err:
@@ -217,8 +248,8 @@ class MockHomeAssistantClient:
             return []
         entity_ids = data.get("entity_id") or []
         for entity_id in [entity_ids] if isinstance(entity_ids, str) else entity_ids:
-            if self._state(entity_id)["state"] in UNAVAILABLE:
-                continue
+            if entity_id not in self._changed or self._state(entity_id)["state"] == "unavailable":
+                continue  # the real one says OK here too, and does nothing
             turning_on = service in {"turn_on", "open_valve"}
             words = ("open", "closed") if domain_of(entity_id) == "valve" else ("on", "off")
             now = datetime.now(UTC)
@@ -244,7 +275,11 @@ def create_client() -> HAClient:
 
 
 async def set_water(ha: HAClient, entity_id: str, on: bool) -> None:
-    """Turn a watering entity on or off with the service that suits its domain."""
+    """Turn a watering entity on or off with the service that suits its domain.
+
+    Home Assistant also answers OK, and does nothing, when the entity is unavailable or hasn't
+    loaded yet. Read the state afterwards when it matters whether it worked.
+    """
     domain = domain_of(entity_id)
     if domain not in WATER_SERVICES:
         raise HAError("Watering needs a switch, valve or script entity.", 400)
@@ -287,17 +322,20 @@ def on_periods(history: list[dict[str, Any]], window_start: datetime) -> list[tu
     """
     periods: list[tuple[datetime, datetime]] = []
     started: datetime | None = None
-    running = False
+    running: bool | None = None  # None until the first row that says either way
+    hidden = False  # the window opened inside a gap, so it may have been on all along
     for row in history:
         state = row.get("state") or ""
         if state.lower() in UNAVAILABLE:
+            hidden = hidden or running is None
             continue
         at = datetime.fromisoformat(row["last_changed"])
         if is_on(state) and not running:
+            began_here = running is False or (not hidden and at > window_start + timedelta(seconds=1))
+            started = at if began_here else None
             running = True
-            started = at if at > window_start + timedelta(seconds=1) else None
-        elif not is_on(state) and running:
-            running = False
-            if started is not None and at > started:
+        elif not is_on(state):
+            if running and started is not None and at > started:
                 periods.append((started, at))
+            running = False
     return periods

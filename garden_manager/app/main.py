@@ -7,9 +7,11 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from pathlib import Path
+from time import monotonic
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -18,12 +20,16 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    AfterValidator, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator,
+)
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import ha_client
 from .database import DEFAULT_ZONE, Conflict, Database, NotFound, format_dose, parse_utc, utc_iso
-from .ha_client import UNAVAILABLE, HAClient, HAError, domain_of, friendly_name, is_on
+from .ha_client import (
+    UNAVAILABLE, HAClient, HAError, HAUnreachable, changed_at, domain_of, friendly_name, is_on, water_reading,
+)
 
 VERSION = "1.0.0"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -35,6 +41,10 @@ FIRST_SYNC = timedelta(days=7)
 SYNC_OVERLAP = timedelta(days=1)
 HARVEST_SOON_DAYS = 14
 MAX_WATER_MINUTES = 180
+CONFIRM_SECONDS = 3  # how long Turn off waits for the device to say that it is off
+SETTLE = timedelta(minutes=2)
+HA_STARTING = "Home Assistant is still starting."
+MM_PER_UNIT = {"in": 25.4, "cm": 10.0}
 DEFAULT_RAIN_MM = 5.0
 DEFAULT_OPTIONS = {"climate_zone": DEFAULT_ZONE, "notification_service": "", "default_unit": "metric"}
 
@@ -63,6 +73,16 @@ Month = Annotated[int, Field(ge=1, le=12)]
 WaterEntity = Annotated[str, Field(pattern=r"^(switch|valve|script)\.[a-z0-9_]+$", max_length=255)]
 RainEntity = Annotated[str, Field(pattern=r"^(binary_sensor|sensor)\.[a-z0-9_]+$", max_length=255)]
 Notes = Annotated[str, Field(max_length=2000)]
+
+
+def _this_century(moment: date) -> date:
+    if not 2000 <= moment.year < 2100:
+        raise ValueError("Check the year.")
+    return moment
+
+
+Day = Annotated[date, AfterValidator(_this_century)]
+Moment = Annotated[datetime, AfterValidator(_this_century)]
 
 
 class Model(BaseModel):
@@ -113,7 +133,7 @@ class PlantingIn(Model):
     bed_id: int
     crop_id: str
     method: Literal["seed", "seedling"] = "seedling"
-    planted_on: date | None = None
+    planted_on: Day | None = None
     variety: str = Field(default="", max_length=80)
     notes: Notes = ""
     positions: list[Spot] = Field(min_length=1, max_length=200)
@@ -123,7 +143,7 @@ class PlantEdit(Model):
     x_cm: float = Field(ge=0)
     y_cm: float = Field(ge=0)
     method: Literal["seed", "seedling"]
-    planted_on: date
+    planted_on: Day
     variety: str = Field(max_length=80)
     notes: Notes
 
@@ -149,7 +169,7 @@ class FeedIn(Model):
     dose_per: float | None = Field(default=None, gt=0, le=100_000)
     dose_per_unit: Literal["L", "m2", "plant"] = "L"
     interval_days: int = Field(ge=1, le=730)
-    next_due: date
+    next_due: Day
     bed_id: int | None = None
     crop_id: str | None = None
     notes: Notes = ""
@@ -158,7 +178,7 @@ class FeedIn(Model):
 class ActivityIn(Model):
     type: Literal["watering", "feeding", "note"]
     bed_id: int | None = None
-    occurred_at: datetime | None = None
+    occurred_at: Moment | None = None
     title: str = Field(default="", max_length=120)
     duration_min: float | None = Field(default=None, gt=0, le=1440)
     litres: float | None = Field(default=None, gt=0, le=100_000)
@@ -194,6 +214,61 @@ def apply_changes(model: type[Model], current: dict[str, Any], changes: dict[str
 # ---------------------------------------------------------------------- watering
 
 
+@dataclass
+class Closing:
+    """How far Garden Manager has got with switching one run off. Only kept in memory."""
+
+    last_on: datetime | None = None  # when the device last said that it was on
+    accepted: bool = False  # Home Assistant carried out the command
+    first_sent: float | None = None
+    last_sent: float = 0.0
+
+    def may_send(self) -> bool:
+        """Every check for the first minute, then once a minute, to go easy on cloud services."""
+        now = monotonic()
+        if self.first_sent is None:
+            self.first_sent = now
+        elif now - self.first_sent > 60 and now - self.last_sent < 60:
+            return False
+        self.last_sent = now
+        return True
+
+
+def _away(state: dict[str, Any]) -> str:
+    if state.get("missing"):
+        return f"Home Assistant has no entity called {state['entity_id']}."
+    return "The device is offline in Home Assistant."
+
+
+def _went_off(run: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Whether the device has reported going off since the run began.
+
+    A slow valve still says closed from before for a while, which means nothing yet.
+    """
+    return water_reading(state) == "off" and changed_at(state) >= parse_utc(run["started_at"]) + timedelta(seconds=1)
+
+
+def _actual_end(run: dict[str, Any], state: dict[str, Any], last_on: datetime | None) -> tuple[datetime, str]:
+    """When the water stopped, as far as anyone can tell, and a note for the log when that is unsure.
+
+    state is what the device said just before the last command to switch off.
+    """
+    now, started = datetime.now(UTC), parse_utc(run["started_at"])
+    if water_reading(state) == "on":
+        return now, ""
+    expected = last_on or parse_utc(run["ends_at"])
+    if _went_off(run, state):
+        if changed_at(state) <= expected + timedelta(minutes=1):
+            return min(changed_at(state), now), ""
+        # Garden Manager or the device was away, and the state only tells when it came back.
+        return expected, "The run time is an estimate, because the connection was lost."
+    if water_reading(state) == "unknown":
+        return expected, "The device didn't confirm that it turned off."
+    if expected - started >= SETTLE:
+        return expected, "Home Assistant never reported this as on."
+    return expected, ""
+
+
 class Garden:
     """Shared state plus everything that involves both the database and Home Assistant."""
 
@@ -202,6 +277,7 @@ class Garden:
         self.meta: dict[str, Any] = {}
         self.timezone: tzinfo | None = None  # None means the system time zone
         self.location = ""
+        self._closing: dict[int, Closing] = {}  # by run id
         self._water_lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
 
@@ -215,11 +291,25 @@ class Garden:
         """Read a time without an offset as local garden time."""
         if moment is None:
             return utc_iso()
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=self.timezone) if self.timezone else moment.astimezone()
+        moment = self._local(moment)
         if moment > datetime.now(UTC) + timedelta(minutes=5):
             raise Conflict("That time is in the future.")
         return utc_iso(moment)
+
+    def _local(self, moment: datetime) -> datetime:
+        if moment.tzinfo is not None:
+            return moment
+        return moment.replace(tzinfo=self.timezone) if self.timezone else moment.astimezone()
+
+    def planting_time(self, planted_on: date) -> str:
+        """Where a planting belongs in the activity log: now, or on its own day when that isn't today.
+
+        One that is dated ahead stays out of sight until its day begins.
+        """
+        today = self.today()
+        if planted_on == today:
+            return utc_iso()
+        return utc_iso(self._local(datetime.combine(planted_on, time(12) if planted_on < today else time(0))))
 
     async def refresh_config(self) -> None:
         config = await self.ha.get_config()
@@ -230,128 +320,264 @@ class Garden:
             except (OSError, ValueError, LookupError):
                 log.warning("Unknown time zone %r, using the system time zone", name)
 
-    # A run is stored before anything is switched on, and its end time lives in the database,
-    # so a crash or restart in the middle can never leave a valve open for good.
+    # A run is stored before anything is switched on, and it stays active until the device itself
+    # says that it is off. So neither a crash here nor a device that is offline when the time is up
+    # makes Garden Manager forget a valve. A run of 0 minutes is a start that failed: it is only
+    # watched, in case the command got through after all.
+
+    async def active_run(self, entity_id: str) -> dict[str, Any] | None:
+        return next((r for r in await run_in_threadpool(self.db.active_runs) if r["entity_id"] == entity_id), None)
+
+    async def _update_run(self, run: dict[str, Any], **values: Any) -> None:
+        await run_in_threadpool(self.db.update_run, run["id"], **values)
+        run.update(values)
+
+    async def _ha_started(self) -> bool:
+        """Whether Home Assistant is up. Until it is, it shows states from before it restarted."""
+        return (await self.ha.get_config()).get("state", "RUNNING") == "RUNNING"
+
+    async def _read(self, entity_id: str) -> dict[str, Any]:
+        """The state right now. An entity that Home Assistant doesn't have counts as unavailable."""
+        try:
+            return await self.ha.get_state(entity_id)
+        except HAError as err:
+            if err.status != 404:
+                raise
+            return {"entity_id": entity_id, "state": "unavailable", "missing": True}
+
+    async def _settled(self, entity_id: str, seconds: float) -> dict[str, Any]:
+        """The state once it no longer says on, or when these seconds have passed."""
+        give_up = monotonic() + seconds
+        while True:
+            state = await self._read(entity_id)
+            if water_reading(state) != "on" or monotonic() >= give_up:
+                return state
+            await asyncio.sleep(0.25)
 
     async def start_water(self, bed: dict[str, Any], minutes: int) -> None:
         entity_id = bed["water_entity"]
         if not entity_id:
             raise Conflict("Link this bed to a switch, valve or script first.")
+        script = domain_of(entity_id) == "script"
         async with self._water_lock:
-            state = (await self.ha.get_state(entity_id))["state"]
-            if state == "unavailable":
+            if not await self._ha_started():
+                raise HAError(f"{HA_STARTING} Try again in a minute.", 503)
+            state = await self.ha.get_state(entity_id)
+            if water_reading(state) == "unavailable":
                 raise HAError("Home Assistant says that entity is unavailable, so watering wasn't started.", 409)
-            if is_on(state):
+            if is_on(state["state"]):
                 raise Conflict("That zone is already on.")
+            earlier = await self.active_run(entity_id)
+            if earlier and not earlier["minutes"]:  # the new run looks after the valve from here
+                await self._finish_run(earlier, "failed", datetime.now(UTC))
             run = await run_in_threadpool(self.db.start_run, entity_id, datetime.now(UTC), minutes)
             try:
                 await ha_client.set_water(self.ha, entity_id, True)
             except HAError as err:
-                # The request may have arrived even though the reply did not, so switch off again.
-                with suppress(HAError):
-                    await ha_client.set_water(self.ha, entity_id, False)
-                await run_in_threadpool(self.db.update_run, run["id"], status="failed",
-                                        ended_at=utc_iso(), last_error=str(err))
-                raise
-            if domain_of(entity_id) == "script":
+                raise await self._start_failed(run, err) from err
+            if script:
                 # A script decides for itself how long it runs, so there is nothing to time.
-                await self._finish_run(run, "started", timed=False)
+                await self._finish_run(run, "started", datetime.now(UTC), timed=False)
+
+    async def _start_failed(self, run: dict[str, Any], err: HAError) -> HAError:
+        """Make sure that a start that went wrong leaves nothing running. Returns the error to show."""
+        await self._update_run(run, minutes=0)
+        script = domain_of(run["entity_id"]) == "script"
+        if err.refused or script:  # turning a script off could leave its tap open
+            await self._finish_run(run, "failed", datetime.now(UTC))
+            return err if err.refused else HAError(
+                f"{err} Check whether the script is running before you try again.", err.status)
+        # The command may have arrived even though the answer did not.
+        if await self._close(run):
+            return err
+        return HAError(f"{err} The water may be on. Garden Manager will keep trying to turn it off, "
+                       "so check the tap if you can.", err.status)
 
     async def stop_water(self, bed: dict[str, Any]) -> None:
         entity_id = bed["water_entity"]
         if not entity_id:
             raise Conflict("This bed isn't linked to a watering entity.")
+        if domain_of(entity_id) == "script":
+            raise Conflict("A script turns its own water off. Stopping it early could leave the tap open.")
         async with self._water_lock:
-            run = next((r for r in await run_in_threadpool(self.db.active_runs)
-                        if r["entity_id"] == entity_id), None)
-            try:
-                await ha_client.set_water(self.ha, entity_id, False)
-            except HAError as err:
-                if run:  # keep trying in the background
-                    await run_in_threadpool(self.db.update_run, run["id"], ends_at=utc_iso(), last_error=str(err))
-                raise
-            if run:
-                await self._finish_run(run, "stopped")
+            if run := await self.active_run(entity_id):
+                self._closing.pop(run["id"], None)  # someone is waiting, so send the command right away
+                await self._close(run, wait=CONFIRM_SECONDS)
+                if run["last_error"]:  # merely being slow to confirm isn't one
+                    raise HAError(f"{run['last_error']} Garden Manager will keep trying to turn it off, "
+                                  "so check the tap if you can.")
+                return
+            if not await self._ha_started():
+                raise HAError(f"{HA_STARTING} Try again in a minute.", 503)
+            await ha_client.set_water(self.ha, entity_id, False)
+            state = await self._settled(entity_id, CONFIRM_SECONDS)
+            if water_reading(state) == "unavailable":
+                raise HAError(f"{_away(state)} It couldn't be turned off, so check the tap if you can.")
 
-    async def _finish_run(self, run: dict[str, Any], status: str, timed: bool = True) -> None:
+    async def _close(self, run: dict[str, Any], wait: float = 0) -> bool:
+        """Switch a run off, and finish it once the device says that it is off.
+
+        Home Assistant answers OK, and does nothing, when a device is offline or still loading, so
+        its answer proves nothing. Until the device confirms, the run stays active and check_runs
+        tries again. What is in the way, if anything, is left in run["last_error"]. Returns whether
+        the device is off.
+        """
+        entity_id = run["entity_id"]
+        if run["ends_at"] > utc_iso():
+            await self._update_run(run, ends_at=utc_iso())
+        progress = self._closing.setdefault(run["id"], Closing())
+        before, reading, problem = {"entity_id": entity_id, "state": "unavailable"}, "unavailable", None
+        try:
+            started = await self._ha_started()
+            before = await self._read(entity_id)
+            reading = water_reading(before)
+            unsure = reading == "unknown" or reading == "off" and not progress.accepted
+            if (reading == "on" or started and unsure) and progress.may_send():
+                try:
+                    await ha_client.set_water(self.ha, entity_id, False)
+                    progress.accepted = True
+                except HAError as err:
+                    problem = str(err)
+                reading = water_reading(await self._settled(entity_id, 0 if problem else wait))
+            if reading in {"off", "unknown"} and not started:
+                reading, problem = "unavailable", HA_STARTING
+        except HAError as err:
+            reading, problem = "unavailable", str(err)
+
         now = datetime.now(UTC)
-        elapsed = (now - parse_utc(run["started_at"])).total_seconds() / 60
-        await run_in_threadpool(self.db.update_run, run["id"], status=status, ended_at=utc_iso(now), last_error=None)
+        late, planned = now - parse_utc(run["ends_at"]), timedelta(minutes=run["minutes"])
+        full_time = parse_utc(run["ends_at"]) - parse_utc(run["started_at"]) >= planned
+        done, status, ended, note = False, "completed" if full_time else "stopped", now, ""
+        if "on" in {water_reading(before), reading}:
+            progress.last_on = now
+        if reading == "unavailable":
+            self._closing[run["id"]] = Closing(last_on=progress.last_on)  # start afresh when it is back
+            problem = problem or _away(before)
+            if before.get("missing") and late > timedelta(hours=1) \
+                    and not await run_in_threadpool(self.db.beds_using, entity_id):
+                # Removed from Home Assistant and unlinked here, so there is nothing left to turn off.
+                done, status = True, "failed"
+        elif reading == "on":
+            if late > timedelta(seconds=30):  # a slow device gets time to answer first
+                problem = problem or "The device hasn't confirmed that it's off."
+        elif not run["minutes"]:
+            done = late >= SETTLE  # a start that timed out could still take effect until then
+        else:
+            # Some integrations raise an error when told to close what is closed already, and some
+            # devices never report back. Neither should keep a run open for good.
+            done = progress.accepted and reading == "off" or late >= SETTLE and (
+                progress.accepted or _went_off(run, before))
+            problem = problem or (None if progress.accepted else run["last_error"])
+            ended, note = _actual_end(run, before, progress.last_on)
+
+        if done:
+            await self._finish_run(run, status, ended, note)
+        elif problem != run["last_error"]:
+            if problem:
+                log.error("%s isn't confirmed off, still trying: %s", entity_id, problem)
+            await self._update_run(run, last_error=problem)
+        return reading == "off" and (done or progress.accepted)
+
+    async def _finish_run(self, run: dict[str, Any], status: str, ended: datetime, note: str = "",
+                          timed: bool = True) -> None:
+        """Stop tracking a run and log it for each bed it watered.
+
+        A start that failed isn't logged here. If any water did run, the history sync finds it.
+        """
+        self._closing.pop(run["id"], None)
+        await self._update_run(run, status=status if run["minutes"] else "failed", ended_at=utc_iso(ended),
+                               last_error=None)
+        if not run["minutes"]:
+            return
+        elapsed = max(0.0, (ended - parse_utc(run["started_at"])).total_seconds() / 60)
         for bed in await run_in_threadpool(self.db.beds_using, run["entity_id"]):
             await run_in_threadpool(self.db.add_activity, {
-                "type": "watering", "source": "app", "title": "Watered",
+                "type": "watering", "source": "app", "title": "Watered", "notes": note,
                 "occurred_at": run["started_at"], "bed_id": bed["id"],
                 "entity_id": run["entity_id"], "duration_min": round(elapsed, 1) if timed else None,
             })
 
     async def check_runs(self) -> None:
-        """Switch off runs whose time is up. Failures are retried on the next check."""
-        async with self._water_lock:
-            for run in await run_in_threadpool(self.db.active_runs):
+        """Switch off runs whose time is up, and keep at it until each device confirms."""
+
+        async def check(run: dict[str, Any]) -> None:
+            try:
                 time_is_up = datetime.now(UTC) >= parse_utc(run["ends_at"])
-                if not time_is_up and not await self._closed_elsewhere(run):
-                    continue
-                try:
-                    # Sent even when it looks closed already, in case that state is stale.
-                    await ha_client.set_water(self.ha, run["entity_id"], False)
-                    await self._finish_run(run, "completed" if time_is_up else "stopped")
-                except HAError as err:
-                    if run["last_error"] != str(err):
-                        log.error("Could not switch off %s, retrying: %s", run["entity_id"], err)
-                        await run_in_threadpool(self.db.update_run, run["id"], last_error=str(err))
+                if time_is_up or await self._closed_elsewhere(run):
+                    await self._close(run)
+            except Exception:
+                log.exception("Could not check %s", run["entity_id"])
+
+        # Side by side, so that trouble with one valve never keeps another one open.
+        async with self._water_lock:
+            await asyncio.gather(*map(check, await run_in_threadpool(self.db.active_runs)))
 
     async def _closed_elsewhere(self, run: dict[str, Any]) -> bool:
         """Whether someone switched a running zone off from outside Garden Manager."""
         if datetime.now(UTC) - parse_utc(run["started_at"]) < timedelta(minutes=1):
-            return False  # give a slow valve time to report that it opened
+            return False  # the first reports after opening can be out of date
         try:
             state = (await self.ha.get_states()).get(run["entity_id"])
+            return state is not None and _went_off(run, state) and await self._ha_started() \
+                and _went_off(run, await self._read(run["entity_id"]))
         except HAError:
             return False
-        return state is not None and state["state"].lower() in {"off", "closed"}
 
     async def stop_all(self) -> None:
         """Close everything Garden Manager opened before it shuts down."""
 
         async def stop(run: dict[str, Any]) -> None:
+            closed = False
             try:
-                async with asyncio.timeout(10):
-                    await ha_client.set_water(self.ha, run["entity_id"], False)
-                await self._finish_run(run, "stopped")
-            except (HAError, TimeoutError) as err:
-                log.error("Could not switch off %s while stopping, will retry on start: %s", run["entity_id"], err)
+                async with asyncio.timeout(12):
+                    closed = await self._close(run, wait=6)
+            except TimeoutError:
+                pass
+            except Exception:
+                log.exception("Could not switch off %s", run["entity_id"])
+            if not closed:
+                log.error("%s isn't confirmed off. Trying again at the next start.", run["entity_id"])
 
         async with self._water_lock:
             await asyncio.gather(*map(stop, await run_in_threadpool(self.db.active_runs)))
 
     async def sync_history(self) -> int:
         """Copy irrigation that Home Assistant ran by itself into the activity log."""
-        added = 0
+        added, unread = 0, []
         async with self._sync_lock:
             beds = await run_in_threadpool(self.db.list_beds)
             for entity_id in sorted({b["water_entity"] for b in beds if b["water_entity"]}):
-                now, key = datetime.now(UTC), _sync_key(entity_id)
-                last = await run_in_threadpool(self.db.get_setting, key)
-                start = max(now - FIRST_SYNC, parse_utc(last) - SYNC_OVERLAP) if last else now - FIRST_SYNC
                 try:
-                    history = await self.ha.get_history(entity_id, start, now)
-                    name = friendly_name((await self.ha.get_states()).get(entity_id) or {"entity_id": entity_id})
+                    added += await self._sync_entity(entity_id, [b for b in beds if b["water_entity"] == entity_id])
+                except HAUnreachable:
+                    raise
                 except HAError as err:
                     if err.status == 404:
                         log.warning("Home Assistant has no history for %s", entity_id)
-                        continue
-                    raise
-                for begun, ended in ha_client.on_periods(history, start):
-                    if await run_in_threadpool(self.db.run_near, entity_id, begun, timedelta(minutes=2)):
-                        continue  # already logged by finish_run
-                    for bed in (b for b in beds if b["water_entity"] == entity_id):
-                        added += await run_in_threadpool(self.db.add_synced_activity, {
-                            "type": "watering", "title": f"{name} ran", "occurred_at": utc_iso(begun),
-                            "bed_id": bed["id"], "bed_name": bed["name"], "entity_id": entity_id,
-                            "duration_min": round((ended - begun).total_seconds() / 60, 1),
-                            "external_key": f"ha:{entity_id}:{bed['id']}:{int(begun.timestamp())}",
-                        })
-                await run_in_threadpool(self.db.set_setting, key, utc_iso(now))
+                    else:
+                        unread.append(entity_id)
+        if unread:
+            raise HAError(f"Home Assistant couldn't read the history of {', '.join(unread)}. "
+                          "Any other zones are up to date.")
+        return added
+
+    async def _sync_entity(self, entity_id: str, beds: list[dict[str, Any]]) -> int:
+        added, now, key = 0, datetime.now(UTC), _sync_key(entity_id)
+        last = await run_in_threadpool(self.db.get_setting, key)
+        start = max(now - FIRST_SYNC, parse_utc(last) - SYNC_OVERLAP) if last else now - FIRST_SYNC
+        history = await self.ha.get_history(entity_id, start, now)
+        name = friendly_name((await self.ha.get_states()).get(entity_id) or {"entity_id": entity_id})
+        for begun, ended in ha_client.on_periods(history, start):
+            if await run_in_threadpool(self.db.run_covers, entity_id, begun, timedelta(minutes=2)):
+                continue  # already logged by _finish_run
+            for bed in beds:
+                added += await run_in_threadpool(self.db.add_synced_activity, {
+                    "type": "watering", "title": f"{name} ran", "occurred_at": utc_iso(begun),
+                    "bed_id": bed["id"], "bed_name": bed["name"], "entity_id": entity_id,
+                    "duration_min": round((ended - begun).total_seconds() / 60, 1),
+                    "external_key": f"ha:{entity_id}:{bed['id']}:{int(begun.timestamp())}",
+                })
+        await run_in_threadpool(self.db.set_setting, key, utc_iso(now))
         return added
 
     def _rain_status(self, bed: dict[str, Any], default: dict[str, Any],
@@ -359,13 +585,14 @@ class Garden:
         entity_id = bed["rain_entity"] or default["rain_entity"]
         if not entity_id:
             return None
-        threshold = bed["rain_threshold"] or default["rain_threshold"]
         state = states.get(entity_id) or {"entity_id": entity_id, "state": "unavailable"}
         numeric = state["state"].lower() not in UNAVAILABLE and _is_number(state["state"])
+        unit = (state.get("attributes") or {}).get("unit_of_measurement") or ""
+        # Limits are entered in mm. Compare, and show, in the unit that the sensor uses.
+        threshold = (bed["rain_threshold"] or default["rain_threshold"]) / MM_PER_UNIT.get(unit.partition("/")[0], 1)
         return {
-            "entity_id": entity_id, "name": friendly_name(state), "state": state["state"],
-            "unit": (state.get("attributes") or {}).get("unit_of_measurement", ""),
-            "threshold": threshold if numeric else None,
+            "entity_id": entity_id, "name": friendly_name(state), "state": state["state"], "unit": unit,
+            "threshold": round(threshold, 2) if numeric else None,
             "paused": ha_client.rain_skip_active(entity_id, state["state"], threshold),
             "own": bool(bed["rain_entity"]),
         }
@@ -396,7 +623,8 @@ class Garden:
                 "entity_name": friendly_name(state) if state else None,
                 "domain": domain_of(entity_id) if entity_id else None,
                 "state": state["state"] if state else None,
-                "on": is_on(state["state"]) if state else False,
+                # Also on while a run is active, so that it can always be turned off.
+                "on": bool(state and is_on(state["state"]) or run and run["minutes"]),
                 "run": {k: run[k] for k in ("started_at", "ends_at", "minutes", "last_error")} if run else None,
                 "last_watered": last.get(bed["id"]),
                 "rain": self._rain_status(bed, rain, states),
@@ -556,6 +784,10 @@ def create_app(db: Database | None = None, ha: HAClient | None = None,
     async def ha_failed(_: Request, err: HAError) -> JSONResponse:
         return JSONResponse({"detail": str(err)}, err.status)
 
+    @app.exception_handler(OverflowError)
+    async def out_of_range(_: Request, __: OverflowError) -> JSONResponse:
+        return JSONResponse({"detail": "That number or date is out of range."}, 422)
+
     @app.exception_handler(RequestValidationError)
     async def invalid(_: Request, err: RequestValidationError) -> JSONResponse:
         return JSONResponse({"detail": readable_errors(err.errors())}, 422)
@@ -642,8 +874,9 @@ def create_app(db: Database | None = None, ha: HAClient | None = None,
         await run_in_threadpool(db.delete_bed, bed_id)
 
     async def _require_idle(bed: dict[str, Any]) -> None:
-        runs = await run_in_threadpool(db.active_runs)
-        if any(r["entity_id"] == bed["water_entity"] for r in runs):
+        run = await garden.active_run(bed["water_entity"])
+        # A device that can't be reached mustn't lock its bed for good. It is turned off when it returns.
+        if run and run["minutes"] and not (run["last_error"] and run["ends_at"] <= utc_iso()):
             raise Conflict("This bed is being watered. Turn the water off first.")
 
     @app.get("/api/plants")
@@ -655,13 +888,12 @@ def create_app(db: Database | None = None, ha: HAClient | None = None,
         values = planting.model_dump(mode="json", exclude={"positions"})
         planted_on = planting.planted_on or garden.today()
         values["planted_on"] = planted_on.isoformat()
-        # A planting entered after the fact belongs on its own day in the activity log.
-        backdated = datetime.combine(planted_on, time(12)) if planted_on < garden.today() else None
-        return db.create_plants(values, [p.model_dump() for p in planting.positions], garden.to_utc(backdated))
+        return db.create_plants(values, [p.model_dump() for p in planting.positions], garden.planting_time(planted_on))
 
     @app.patch("/api/plants/{plant_id}")
     def update_plant(plant_id: int, changes: dict[str, Any]) -> dict[str, Any]:
-        return db.update_plant(plant_id, apply_changes(PlantEdit, db.get_plant(plant_id), changes))
+        values = apply_changes(PlantEdit, db.get_plant(plant_id), changes)
+        return db.update_plant(plant_id, values, garden.planting_time(date.fromisoformat(values["planted_on"])))
 
     @app.post("/api/plants/{plant_id}/harvest")
     def harvest_plant(plant_id: int, harvest: HarvestIn) -> dict[str, Any]:

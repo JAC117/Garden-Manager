@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -65,6 +65,27 @@ def test_custom_crop_lifecycle(client, bed):
     assert client.delete("/api/crops/tomato").status_code == 409
 
 
+def test_custom_crop_can_be_deleted_once_its_plants_are_gone(client, bed):
+    body = {"name": "Okra", "family": "Malvaceae", "spacing_cm": 45, "days_to_maturity": 65, "sun": "Full Sun",
+            "water_needs": "Medium", "companions": ["basil"]}
+    okra = client.post("/api/crops", json=body).json()["id"]
+    planted = plant(client, bed, okra).json()[0]
+    assert "still planted in North bed" in client.delete(f"/api/crops/{okra}").json()["detail"]
+    client.post(f"/api/plants/{planted['id']}/remove", json={})
+    schedule = feed(client, crop_id=okra).json()
+    assert "feeding schedule" in client.delete(f"/api/crops/{okra}").json()["detail"]
+    client.delete(f"/api/feeds/{schedule['id']}")
+    assert client.delete(f"/api/crops/{okra}").status_code == 204
+    crops = {c["id"]: c for c in client.get("/api/crops").json()}
+    assert okra not in crops and okra not in crops["basil"]["companions"]
+    assert "is_deleted" not in crops["basil"]
+    # What grew is still on record, and nothing new can use the crop.
+    assert client.get("/api/plants?archived=true").json()[0]["crop_name"] == "Okra"
+    assert plant(client, bed, okra).status_code == 404 and client.delete(f"/api/crops/{okra}").status_code == 404
+    assert client.patch("/api/crops/basil", json={"companions": [okra]}).status_code == 409
+    assert client.post("/api/crops", json=body).json()["name"] == "Okra"
+
+
 @pytest.mark.parametrize("change", [
     {"sow_months": [13]}, {"spacing_cm": 0}, {"name": None}, {"id": "x"}, {"companions": ["nope"]},
     {"companions": ["tomato"]}, {"companions": ["basil"], "antagonists": ["basil"]},
@@ -125,6 +146,49 @@ def test_deleting_a_mistake_corrects_the_log(client, bed):
     assert entry["title"] == "Sowed Carrot" and entry["quantity"] == 1
     client.delete(f"/api/plants/{rows[1]['id']}")
     assert client.get("/api/activity").json()["items"] == []
+
+
+def plantings(client):
+    """Planting entries in the log, as (title, day)."""
+    zone = client.app.state.garden.timezone
+    return sorted((i["title"], datetime.fromisoformat(i["occurred_at"]).astimezone(zone).date())
+                  for i in client.get("/api/activity?type=planting").json()["items"])
+
+
+def test_correcting_a_planting_corrects_the_log(client, bed):
+    first, second, third = plant(client, bed, "carrot", spots=((10, 10), (20, 10), (30, 10)), method="seed").json()
+    earlier = TODAY - timedelta(days=12)
+    client.patch(f"/api/plants/{first['id']}", json={"planted_on": earlier.isoformat()})
+    assert plantings(client) == [("Sowed 2 × Carrot", TODAY), ("Sowed Carrot", earlier)]
+    client.patch(f"/api/plants/{second['id']}", json={"planted_on": earlier.isoformat()})
+    client.patch(f"/api/plants/{third['id']}", json={"planted_on": earlier.isoformat()})
+    assert plantings(client) == [("Sowed 3 × Carrot", earlier)], "one entry again, as for one row"
+    client.patch(f"/api/plants/{first['id']}", json={"method": "seedling"})
+    assert plantings(client) == [("Planted Carrot", earlier), ("Sowed 2 × Carrot", earlier)]
+    before = client.get("/api/activity").json()
+    client.patch(f"/api/plants/{first['id']}", json={"x_cm": 50, "notes": "moved", "variety": "Nantes"})
+    assert client.get("/api/activity").json() == before
+    # An entry that was deleted from the log stays deleted.
+    entry = next(i for i in before["items"] if i["title"] == "Planted Carrot")
+    client.delete(f"/api/activity/{entry['id']}")
+    client.patch(f"/api/plants/{first['id']}", json={"planted_on": TODAY.isoformat()})
+    assert plantings(client) == [("Sowed 2 × Carrot", earlier)]
+
+
+def test_planting_dated_ahead_is_logged_on_its_day(client, bed, monkeypatch):
+    day = TODAY + timedelta(days=5)
+    planned = plant(client, bed, "carrot", spots=((10, 10), (20, 10)), planted_on=day.isoformat()).json()
+    assert plantings(client) == []
+    garden = client.app.state.garden
+    with garden.db.connect() as conn:
+        at = conn.execute("SELECT occurred_at FROM activity_logs").fetchone()["occurred_at"]
+    assert datetime.fromisoformat(at).astimezone(garden.timezone).date() == day
+    # Brought forward to today, it shows up. Taken out before its day, it never does.
+    client.patch(f"/api/plants/{planned[0]['id']}", json={"planted_on": TODAY.isoformat()})
+    assert plantings(client) == [("Planted Carrot", TODAY)]
+    client.post(f"/api/plants/{planned[1]['id']}/remove", json={})
+    with garden.db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM activity_logs WHERE type = 'planting'").fetchone()[0] == 1
 
 
 def test_deleting_a_bed_keeps_its_history(client, bed):
@@ -200,20 +264,47 @@ def test_activity_filters_and_paging(client, bed):
     assert len(seen) == len(set(seen)) == 6
     assert client.get("/api/activity?before=1;DROP").status_code == 422
     assert client.post("/api/activity", json={"type": "watering"}).status_code == 422
-    assert client.post("/api/activity", json={"type": "note", "notes": "x", "occurred_at": "2999-01-01T00:00"}).status_code == 409
+    assert client.post("/api/activity", json={"type": "note", "notes": "x", "occurred_at": "2099-01-01T00:00"}).status_code == 409
+
+
+@pytest.mark.parametrize(("method", "path", "body", "status"), [
+    ("POST", "plants", {"crop_id": "", "positions": [{"x_cm": 5, "y_cm": 5}]}, 404),
+    ("POST", "plants", {"crop_id": "tomato", "planted_on": "9999-12-31", "positions": [{"x_cm": 5, "y_cm": 5}]}, 422),
+    ("POST", "feeds", {"product": "x", "feed_type": "liquid", "interval_days": 7, "next_due": "2026-01-01",
+                       "crop_id": ""}, 404),
+    ("POST", "activity", {"type": "note", "notes": "x", "occurred_at": "0026-12-01T08:00"}, 422),
+    ("GET", "plants?bed_id=99999999999999999999", None, 422), ("DELETE", "beds/99999999999999999999", None, 422),
+])
+def test_absurd_input_gets_a_readable_answer(client, bed, method, path, body, status):
+    answer = client.request(method, f"/api/{path}", json=body and {"bed_id": bed["id"], **body})
+    assert answer.status_code == status and isinstance(answer.json()["detail"], str)
+    assert client.get("/api/plants").json() == []
 
 
 # ---------------------------------------------------------------- storage
 
 
+def test_database_from_the_first_version_is_upgraded(tmp_path, monkeypatch):
+    path = tmp_path / "garden.db"
+    monkeypatch.setattr(database, "MIGRATIONS", database.MIGRATIONS[:1])
+    db = Database(path)
+    db._migrate()
+    with db.connect() as conn:
+        conn.execute("INSERT INTO beds (name, width_cm, length_cm, created_at) VALUES ('Old bed', 90, 120, 'x')")
+    monkeypatch.undo()
+    db.initialise()
+    assert db.list_beds()[0]["name"] == "Old bed" and len(db.list_crops()) >= 25
+
+
 def test_failed_migration_leaves_the_database_alone(tmp_path, monkeypatch):
     path = tmp_path / "garden.db"
     Database(path).initialise()
+    version = len(database.MIGRATIONS)
     monkeypatch.setattr(database, "MIGRATIONS", (*database.MIGRATIONS, "CREATE TABLE extra (id); SELECT nope;"))
     with pytest.raises(sqlite3.Error):
         Database(path).initialise()
     conn = sqlite3.connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == version
     assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'extra'").fetchone()
     conn.close()
     monkeypatch.undo()
