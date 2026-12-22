@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0
+
+New
+
+- **Daily reminders.** Feeds that are due, crops that have become ready and dry beds, at the time you choose. Set them up with **Reminders** on the dashboard.
+- **Heat warnings.** A message on the evening before a hot day, with the plants to look after first. Hot days also show on the dashboard. This needs a weather service in Home Assistant.
+- **Crop rotation.** Each bed lists what grew there before, and warns when the same plant family would return to the same spot within three years. You can change the period and add earlier crops by hand.
+- **Crop suggestions.** Click an empty spot in a bed to see what fits there this month, best choices first.
+- **Soil moisture.** Link a sensor to a bed to see when it is dry.
+- **Harvest totals.** A new page adds up what you've picked for each crop, bed and season. You can log a harvest there too, and give it an earlier date.
+
+Changed
+
+- **Send a test** has moved from the Feeding page to **Reminders**.
+
 ## 1.0.1
 
 Watering

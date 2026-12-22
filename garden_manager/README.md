@@ -3,9 +3,11 @@
 A Home Assistant app (formerly called an add-on) for planning and running a vegetable garden. It opens in the Home Assistant sidebar and stores everything on your own machine.
 
 - **Dashboard:** feeds that are due, zones that are watering, crops nearly ready to pick, what to plant this month, and one activity log.
-- **Beds:** a to-scale plan of each bed on a 10 cm grid. Click to place a plant or drag to plant a row. Good and poor neighbours are marked as you go.
-- **Watering:** link beds to `switch`, `valve` or `script` entities, water for a set time, log hand watering, and show when a rain sensor says to skip.
-- **Feeding:** repeating schedules with dose rates, a dilution calculator and phone reminders.
+- **Beds:** a to-scale plan of each bed on a 10 cm grid. Click to place a plant or drag to plant a row. Good and poor neighbours are marked as you go, and so is planting the same family in the same spot too soon. Click an empty spot to see which crops fit there.
+- **Watering:** link beds to `switch`, `valve` or `script` entities, water for a set time, log hand watering, show when a rain sensor says to skip, and see which beds are dry from soil moisture sensors.
+- **Feeding:** repeating schedules with dose rates and a dilution calculator.
+- **Harvest:** what you've picked, added up for each crop, bed and season.
+- **Reminders:** a daily message with what there is to do, and a warning on the evening before a hot day.
 - **Planner:** sowing, transplanting and harvest months for 40 crops in Perth, Western Australia. Edit them or add your own.
 
 ## Install
@@ -29,10 +31,20 @@ Set these in the app's **Configuration** tab, then restart it.
 | Option | Default | What it does |
 | --- | --- | --- |
 | `climate_zone` | `au_wa_perth` | Which crop calendar to load. Perth is the only one supplied. |
-| `notification_service` | empty | Where reminders go, for example `notify.mobile_app_phone`. |
+| `notification_service` | empty | Where reminders go, for example `notify.mobile_app_phone`. Without it, nothing can be sent. |
 | `default_unit` | `metric` | `metric` or `imperial`. Changes display and entry only. The grid stays at 10 cm. |
 
-Reminders are sent when you press **Send what's due now** on the Feeding page. They are not sent on a timer.
+Everything else is set in Garden Manager itself.
+
+## Reminders and heat warnings
+
+Select **Reminders** on the dashboard to set them up. Both are off to begin with. To get messages you also need `notification_service`.
+
+- **Every day**, at the time you choose, you get the feeds that are due, crops that have become ready and beds with dry soil. A crop is mentioned once, on the first reminder after it becomes ready. On days with nothing to do you get no message.
+- **Before a hot day** you get a warning on the evening before, with the plants to look after first: crops that like shade, and anything planted in the past three weeks. You choose how hot counts as hot. The forecast comes from a weather service that you have set up in Home Assistant. Hot days in the next three days also show on the dashboard.
+- If Home Assistant is down at that moment, Garden Manager keeps trying for up to three hours. If a reminder can't be sent, the dashboard says why.
+
+**Send what's due now** on the Feeding page sends the daily message at once, with every crop that is ready.
 
 ## How watering works
 
@@ -43,7 +55,14 @@ Reminders are sent when you press **Send what's due now** on the Feeding page. T
 - **Nothing can turn off a device that is offline, or while the whole machine is off.** For real protection against flooding, also set a maximum run time on the valve or controller itself.
 - Link the device's own entity where you can. A template or group that still says "off" while the device behind it is offline hides the problem from Garden Manager.
 - The rain sensor is for information. It doesn't stop your own automations.
+- Soil moisture sensors are for information too. They mark dry beds, but never start the water. Sensors differ a lot, so set the limit for each bed: about half of what the sensor reads the day after a thorough watering is a good start.
 - Irrigation that Home Assistant runs by itself is copied into the activity log every 5 minutes. The first sync goes back 7 days.
+
+## Crop rotation and suggestions
+
+- Plants that grew in a bed for two weeks or more are listed on its page once you remove them. Add what grew there earlier with **Add an earlier crop**.
+- When you choose a crop, the places where the same family grew recently are shaded, and planting there gives a warning. It never stops you. The usual advice is to wait three years or more. You can change that on the bed page.
+- Suggestions for an empty spot include only crops to sow or plant this month that have enough room. Good neighbours come first. Crops with a poor neighbour, too little sun or the same family before them come last, with the reason.
 
 ## Data and access
 
