@@ -277,14 +277,23 @@ def test_forecast_is_refreshed_and_outlives_a_short_outage(garden, monkeypatch):
     back = garden.fail(HAUnreachable("Can't reach Home Assistant. It may be restarting."), on="get_forecast")
     clock[0] += main.FORECAST_SECONDS
     assert len(garden.at("18:00").check()) == 1, "the last forecast is still good enough"
-    assert "restarting" in garden.state["forecast_error"]
+    assert garden.state["forecast_error"] is None and garden.state["hot"]
     clock[0] += 6 * 3600
     assert garden.at("18:00", day=1).check() == [] and garden.state["hot"] == []
-    assert "restarting" in garden.state["errors"][0], "too old to go by"
+    assert "restarting" in garden.state["errors"][0] and "restarting" in garden.state["forecast_error"], "too old to go by"
     back()
     clock[0] += 120
     garden.at("18:01", day=1).check()
     assert garden.state["errors"] == [] and garden.state["forecast_error"] is None
+
+
+def test_other_settings_can_change_without_the_forecast(garden):
+    warned(garden)
+    garden.fail(HAUnreachable("Can't reach Home Assistant. It may be restarting."), on="get_forecast")
+    assert warned(garden, daily=True, heat_from=35).status_code == 200
+    assert garden.state["daily"] and garden.state["heat_from"] == 35
+    garden.set(daily=True)
+    assert warned(garden).status_code == 502, "switched on again, so it is checked"
 
 
 def test_weather_entity_is_checked_when_saving(garden):

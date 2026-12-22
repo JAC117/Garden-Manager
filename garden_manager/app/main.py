@@ -742,9 +742,9 @@ class Garden:
     async def save_reminders(self, settings: ReminderSettings) -> None:
         """Store the settings. A reminder that was switched on or moved starts the next time its hour comes."""
         async with self._reminder_lock:
-            if settings.heat:
-                await self._read_forecast(settings.weather_entity)
             before = await run_in_threadpool(self.reminder_settings)
+            if settings.heat and (not before.heat or settings.weather_entity != before.weather_entity):
+                await self._read_forecast(settings.weather_entity)  # so that a wrong choice shows right away
             state, now = await run_in_threadpool(self.db.get_setting, "reminded", {}), self.now()
             for kind in ("daily", "heat"):
                 at = getattr(settings, f"{kind}_at")
@@ -851,9 +851,13 @@ class Garden:
         text, ripe = await self.daily_message(state.get("told", ()))
         return ("In the garden today", text) if text else None, {"told": ripe}
 
+    @property
+    def forecast_is_old(self) -> bool:
+        return monotonic() - self._forecast_at > FORECAST_KEEPS
+
     def hot_days(self, heat_from: float) -> list[tuple[date, float]]:
         """Today and the next few days, as far as they are forecast to be hot."""
-        if monotonic() - self._forecast_at > FORECAST_KEEPS:
+        if self.forecast_is_old:
             return []
         days = [self.today() + timedelta(days=n) for n in range(HOT_DAYS_AHEAD + 1)]
         return [(day, self.highs[day]) for day in days if self.highs.get(day, -100) >= heat_from]
@@ -876,7 +880,7 @@ class Garden:
 
     async def _heat_reminder(self, heat_from: float) -> tuple[Message | None, dict[str, Any]]:
         tomorrow = self.today() + timedelta(days=1)
-        if monotonic() - self._forecast_at > FORECAST_KEEPS:
+        if self.forecast_is_old:
             raise HAError(self.forecast_error or "There is no recent forecast.")
         if tomorrow not in self.highs:
             raise HAError("The forecast doesn't cover tomorrow.")
@@ -909,7 +913,7 @@ class Garden:
         hot = self.hot_days(settings.heat_from) if settings.heat else []
         return settings.model_dump() | {
             "service": self.options["notification_service"], "next": upcoming, "errors": errors,
-            "forecast_error": self.forecast_error if settings.heat else None,
+            "forecast_error": self.forecast_error if settings.heat and self.forecast_is_old else None,
             "hot": [{"day": day.isoformat(), "high": round(high, 1)} for day, high in hot],
             "at_risk": self.heat_risk() if hot else [],
         }

@@ -1073,7 +1073,7 @@ const Plan = {
     }
     const count = line => line.entries.reduce((n, e) => n + (e.spots?.length ?? 0), 0);
     return html`<div class="pane"><h2>Crop rotation</h2>
-      ${clashes.size > 0 && html`<ul class="pairs">${[...clashes.values()].map(({ name, last }) => html`<li class="close">${icon('alert')}<span>${name} is where ${last.crop_name === name ? 'it' : last.crop_name} grew until ${fmtDay(last.ended_on)}</span></li>`)}</ul>`}
+      ${clashes.size > 0 && html`<ul class="pairs">${[...clashes.values()].map(({ name, last }) => html`<li class="close">${icon('history')}<span>${name} is where ${last.crop_name === name ? 'it' : last.crop_name} grew until ${fmtDay(last.ended_on)}</span></li>`)}</ul>`}
       ${lines.length ? html`<ul class="earlier">${short.map(line => html`<li><button type="button" class="line" data-act="show-past" data-id="${line.key}" aria-pressed="${yes(this.shown === line.key)}" title="Show where it grew">${familyDot(line.family)}
           <span>${line.crop_name}${count(line) > 1 && ` × ${count(line)}`} <span class="muted small">until ${fmtDay(line.ended_on)}</span></span></button>
           ${line.id && html`<button type="button" class="icon-btn" data-act="delete-past" data-id="${line.id}" aria-label="Delete ${line.crop_name}, until ${fmtDay(line.ended_on)}">${icon('trash')}</button>`}</li>`)}</ul>
@@ -1383,12 +1383,14 @@ const andList = list => list.length < 2 ? list.join('') : `${list.slice(0, -1).j
 const clock = at => new Date(`2000-01-01T${at}`).toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit' });
 const nameDay = day => daysBetween(today(), day) < 2 ? relDay(day) : `on ${noon(day).toLocaleDateString('en-AU', { timeZone: 'UTC', weekday: 'long' })}`;
 
-/** Hot days ahead, and reminders that couldn't be sent. */
+/** Hot days ahead, and what is wrong with reminders or the forecast. */
 const reminderNotices = () => {
-  const { hot, at_risk: risk, errors } = S.reminders, tender = [...new Set(risk.filter(r => !r.new).map(r => r.crop_name))], young = [...new Set(risk.filter(r => r.new).map(r => r.crop_name))];
+  const problem = (symbol, text) => html`<div class="notice bad">${icon(symbol)}<p style="flex:1">${text}</p><button class="btn" data-act="reminders">Reminders</button></div>`;
+  const { hot, at_risk: risk, errors, forecast_error: blind } = S.reminders, ahead = hot.some(h => h.day > today()), tender = [...new Set(risk.filter(r => !r.new).map(r => r.crop_name))], young = [...new Set(risk.filter(r => r.new).map(r => r.crop_name))];
   return html`${hot.length > 0 && html`<div class="notice">${icon('heat')}<p><b style="font-weight:500">${unit.heat(hot[0].high)} forecast ${nameDay(hot[0].day)}${hot.length > 1 && `, ${andList(hot.slice(1).map(h => `${unit.heat(h.high)} ${nameDay(h.day)}`))}`}.</b>
-      Water early in the morning.${tender.length > 0 && ` Shade ${andList(tender)}${young.length > 0 ? `, and new plants such as ${andList(young)}` : ''}.`}${!tender.length && young.length > 0 && ` Shade new plants such as ${andList(young)}.`}</p></div>`}
-    ${errors.map(error => html`<div class="notice bad">${icon('bell')}<p style="flex:1">The last reminder had a problem: ${error}</p><button class="btn" data-act="reminders">Reminders</button></div>`)}`;
+      ${ahead && 'Water early in the morning.'}${tender.length > 0 && ` Shade ${andList(tender)}${young.length > 0 ? `, and new plants such as ${andList(young)}` : ''}.`}${!tender.length && young.length > 0 && ` Shade new plants such as ${andList(young)}.`}</p></div>`}
+    ${errors.map(error => problem('bell', `The last reminder had a problem: ${error}`))}
+    ${blind && !S.water.error && !errors.includes(blind) && problem('heat', `There are no heat warnings right now: ${blind}`)}`;
 };
 const reminderPlan = () => {
   const r = S.reminders;
