@@ -20,7 +20,7 @@ Log and dates
 
 Pages
 
-- Changes made on another phone or computer no longer break or outdate an open page, and the page says when it has lost its connection.
+- An open page no longer breaks when something is added, changed or deleted on another phone or computer, and it says when it has lost its connection.
 - Dose rates such as 0.25 mL are no longer rounded.
 - Moving a plant with the arrow keys always saves the last spot, and a plant put back where it was no longer stays faded.
 - The device list shows every device, not just the linked one, and **Save** works at the first click while it is open.
