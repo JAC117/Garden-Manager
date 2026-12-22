@@ -165,6 +165,7 @@ MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX idx_past_crops_bed ON past_crops(bed_id);
     """,
+    "ALTER TABLE beds ADD COLUMN soil_entity TEXT; ALTER TABLE beds ADD COLUMN soil_limit REAL;",
 )
 
 CROP_MONTHS = ("sow_months", "transplant_months", "harvest_months")
@@ -175,7 +176,7 @@ CROP_COLUMNS = (
 CROP_LINKS = {"companions": "companion", "antagonists": "antagonist"}
 BED_COLUMNS = (
     "name", "width_cm", "length_cm", "orientation", "sun", "notes",
-    "water_entity", "water_minutes", "rain_entity", "rain_threshold",
+    "water_entity", "water_minutes", "rain_entity", "rain_threshold", "soil_entity", "soil_limit",
 )
 PLANT_COLUMNS = ("bed_id", "crop_id", "x_cm", "y_cm", "method", "planted_on", "variety", "notes")
 FEED_COLUMNS = (

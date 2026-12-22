@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -28,7 +29,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from . import ha_client
 from .database import DEFAULT_ZONE, Conflict, Database, NotFound, format_dose, parse_utc, utc_iso
 from .ha_client import (
-    UNAVAILABLE, HAClient, HAError, HAUnreachable, changed_at, domain_of, friendly_name, is_on, water_reading,
+    HAClient, HAError, HAUnreachable, changed_at, domain_of, friendly_name, is_on, water_reading,
 )
 
 VERSION = "1.0.1"
@@ -46,6 +47,7 @@ SETTLE = timedelta(minutes=2)
 HA_STARTING = "Home Assistant is still starting."
 MM_PER_UNIT = {"in": 25.4, "cm": 10.0}
 DEFAULT_RAIN_MM = 5.0
+DEFAULT_SOIL_LIMIT = 25.0  # percent, and only a starting point, as sensors differ a lot
 DEFAULT_ROTATION_YEARS = 3
 DEFAULT_OPTIONS = {"climate_zone": DEFAULT_ZONE, "notification_service": "", "default_unit": "metric"}
 
@@ -72,7 +74,7 @@ def load_options() -> dict[str, str]:
 Compass = Literal["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 Month = Annotated[int, Field(ge=1, le=12)]
 WaterEntity = Annotated[str, Field(pattern=r"^(switch|valve|script)\.[a-z0-9_]+$", max_length=255)]
-RainEntity = Annotated[str, Field(pattern=r"^(binary_sensor|sensor)\.[a-z0-9_]+$", max_length=255)]
+SensorEntity = Annotated[str, Field(pattern=r"^(binary_sensor|sensor)\.[a-z0-9_]+$", max_length=255)]
 Notes = Annotated[str, Field(max_length=2000)]
 
 
@@ -99,8 +101,10 @@ class BedIn(Model):
     notes: Notes = ""
     water_entity: WaterEntity | None = None
     water_minutes: int = Field(default=10, ge=1, le=MAX_WATER_MINUTES)
-    rain_entity: RainEntity | None = None
+    rain_entity: SensorEntity | None = None
     rain_threshold: float | None = Field(default=None, gt=0, le=1000)
+    soil_entity: SensorEntity | None = None
+    soil_limit: float | None = Field(default=None, gt=0, le=100)
 
 
 class CropIn(Model):
@@ -213,7 +217,7 @@ class WaterStart(Model):
 
 
 class RainSettings(Model):
-    rain_entity: RainEntity | None = None
+    rain_entity: SensorEntity | None = None
     rain_threshold: float = Field(default=DEFAULT_RAIN_MM, gt=0, le=1000)
 
 
@@ -605,7 +609,7 @@ class Garden:
         if not entity_id:
             return None
         state = states.get(entity_id) or {"entity_id": entity_id, "state": "unavailable"}
-        numeric = state["state"].lower() not in UNAVAILABLE and _is_number(state["state"])
+        numeric = _number(state["state"]) is not None
         unit = (state.get("attributes") or {}).get("unit_of_measurement") or ""
         # Limits are entered in mm. Compare, and show, in the unit that the sensor uses.
         threshold = (bed["rain_threshold"] or default["rain_threshold"]) / MM_PER_UNIT.get(unit.partition("/")[0], 1)
@@ -614,6 +618,23 @@ class Garden:
             "threshold": round(threshold, 2) if numeric else None,
             "paused": ha_client.rain_skip_active(entity_id, state["state"], threshold),
             "own": bool(bed["rain_entity"]),
+        }
+
+    def _soil_status(self, bed: dict[str, Any], states: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+        """How moist the soil is. dry is None while the sensor doesn't say."""
+        entity_id = bed["soil_entity"]
+        if not entity_id:
+            return None
+        state = states.get(entity_id) or {"entity_id": entity_id, "state": "unavailable"}
+        value, limit, dry = _number(state["state"]), bed["soil_limit"] or DEFAULT_SOIL_LIMIT, None
+        if value is not None:
+            dry = value < limit
+        elif state["state"].lower() in {"on", "off"}:
+            dry = not is_on(state["state"])  # a moisture binary sensor is on when it is wet
+        return {
+            "entity_id": entity_id, "name": friendly_name(state), "state": state["state"], "value": value,
+            "unit": (state.get("attributes") or {}).get("unit_of_measurement") or "",
+            "limit": None if value is None else limit, "dry": dry,
         }
 
     def rain_settings(self) -> dict[str, Any]:
@@ -647,6 +668,7 @@ class Garden:
                 "run": {k: run[k] for k in ("started_at", "ends_at", "minutes", "last_error")} if run else None,
                 "last_watered": last.get(bed["id"]),
                 "rain": self._rain_status(bed, rain, states),
+                "soil": self._soil_status(bed, states),
             })
         default = self._rain_status({"rain_entity": None, "rain_threshold": None}, rain, states)
         return {"zones": zones, "rain": default, "rain_settings": rain, "error": error}
@@ -706,12 +728,13 @@ def _sync_key(entity_id: str) -> str:
     return f"synced:{entity_id}"
 
 
-def _is_number(text: str) -> bool:
+def _number(text: str) -> float | None:
+    """A sensor state as a number, or None when it isn't one."""
     try:
-        float(text)
+        value = float(text)
     except ValueError:
-        return False
-    return True
+        return None
+    return value if math.isfinite(value) else None
 
 
 async def repeat(job: Callable[[], Awaitable[Any]], seconds: float, name: str) -> None:

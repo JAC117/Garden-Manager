@@ -139,6 +139,34 @@ def test_rain_skip(client, zone, ha):
     assert rain_skip_active("sensor.x", "4.9", 5) is False
 
 
+def test_soil_moisture(client, ha):
+    def soil(entity, limit=None):
+        body = {"name": "Bed", "width_cm": 100, "length_cm": 100, "soil_entity": entity, "soil_limit": limit}
+        bed = client.post("/api/beds", json=body).json()
+        return overview(client, bed)["soil"]
+
+    ha._attributes["binary_sensor.pot"], ha._changed["binary_sensor.pot"] = {}, [(datetime.now(UTC), "off")]
+    ha._attributes["sensor.odd"], ha._changed["sensor.odd"] = {}, [(datetime.now(UTC), "nan")]
+    kitchen = soil("sensor.kitchen_bed_soil")
+    assert kitchen["dry"] is True and kitchen["value"] == 14 and kitchen["unit"] == "%" and kitchen["limit"] == 25
+    assert soil("sensor.kitchen_bed_soil", 14)["dry"] is False, "at the limit is still fine"
+    assert soil("sensor.herb_bed_soil")["dry"] is False and soil("sensor.herb_bed_soil", 40)["dry"] is True
+    assert soil("binary_sensor.pot")["dry"] is True and soil("binary_sensor.pot")["limit"] is None
+    ha._changed["binary_sensor.pot"].append((datetime.now(UTC), "on"))
+    assert soil("binary_sensor.pot")["dry"] is False
+    assert soil("sensor.odd")["dry"] is None and soil("sensor.gone")["dry"] is None
+    assert soil(None) is None
+
+
+def test_soil_settings_are_checked(client, zone):
+    path = f"/api/beds/{zone['id']}"
+    assert client.patch(path, json={"soil_entity": "switch.veggie_bed_drip"}).status_code == 422
+    assert client.patch(path, json={"soil_limit": 101}).status_code == 422
+    changed = client.patch(path, json={"soil_entity": "sensor.herb_bed_soil", "soil_limit": 30}).json()
+    assert (changed["soil_entity"], changed["soil_limit"]) == ("sensor.herb_bed_soil", 30)
+    assert changed["water_entity"] == zone["water_entity"]
+
+
 def test_on_periods_ignores_gaps_and_unknown_starts():
     t0 = datetime(2026, 1, 1, tzinfo=UTC)
     rows = [("on", 0), ("off", 5), ("on", 10), ("unavailable", 12), ("on", 13), ("off", 20), ("on", 30)]

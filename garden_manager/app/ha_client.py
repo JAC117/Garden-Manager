@@ -180,6 +180,7 @@ class MockHomeAssistantClient:
         self._changed: dict[str, list[tuple[datetime, str]]] = {}
         self._attributes: dict[str, dict[str, Any]] = {}
         self.sent_notifications: list[dict[str, Any]] = []
+        moisture = {"device_class": "moisture", "unit_of_measurement": "%"}
         # Entity id, name, current state, further attributes.
         demo: list[tuple[str, str, str, dict[str, Any]]] = [
             ("switch.veggie_bed_drip", "Veggie bed drip line", "off", {}),
@@ -191,6 +192,8 @@ class MockHomeAssistantClient:
             ("binary_sensor.rain_skip", "Rain skip", "off", {"device_class": "moisture"}),
             ("sensor.rain_last_24_hours", "Rain in the last 24 hours", "0.4",
              {"device_class": "precipitation", "unit_of_measurement": "mm"}),
+            ("sensor.kitchen_bed_soil", "Kitchen bed soil", "14", moisture),
+            ("sensor.herb_bed_soil", "Herb bed soil", "38", moisture),
             ("sensor.backyard_temperature", "Backyard temperature", "31.5",
              {"device_class": "temperature", "unit_of_measurement": "°C"}),
         ]
